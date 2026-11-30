@@ -376,9 +376,14 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
  * the values that produced the verified frame (written ~QS_SENSOR_DELAY
  * frames earlier), NOT the AE's latest write — the AE gain limit-cycle
  * keeps moving between write and effect, a "latest-write" seed lands at a
- * random cycle phase and alternates the next wake's starting point. */
+ * random cycle phase and alternates the next wake's starting point.
+ *
+ * out_luma / out_tgt (nullable) publish what the gate judged: the luma of
+ * the last stats sample and the AE target it was compared against. The
+ * caller uses them to qualify a timeout (bright-side seed demotion). */
 static int qs_wait_ae_verified(uint32_t budget_ms,
-                               uint32_t *seed_e, uint32_t *seed_g)
+                               uint32_t *seed_e, uint32_t *seed_g,
+                               uint8_t *out_luma, uint8_t *out_tgt)
 {
     uint32_t t0 = HAL_GetTick();
     uint8_t tgt = 0, L = 0, L_prev = 0;
@@ -392,10 +397,14 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     /* ring of last E/G writes indexed by stats frame id, for attribution */
     struct { uint32_t fid; uint32_t e, g; } ring[8] = {0};
 
+    if (out_luma) *out_luma = 0;
+    if (out_tgt) *out_tgt = 0;
+
     if (camera_ae_get_target(&tgt) != AICAM_OK) {
         QT_TRACE("[QS] ", "verify: no target, fall through");
         return 3;
     }
+    if (out_tgt) *out_tgt = tgt;
     QT_TRACE("[QS] ", "verify begin tgt=%u budget=%lums",
              (unsigned)tgt, (unsigned long)budget_ms);
 
@@ -453,6 +462,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             QT_TRACE("[QS] ", "verify exit=1 inband L=%u e=%lu g=%lu +%lums",
                      (unsigned)L, (unsigned long)e, (unsigned long)g,
                      (unsigned long)(HAL_GetTick() - t0));
+            if (out_luma) *out_luma = L;
             return 1;
         }
         /* clamped-accept: exposure at its ceiling, gain STABLE for N frames,
@@ -503,6 +513,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             QT_TRACE("[QS] ", "verify exit=2 clamp L=%u e=%lu g=%lu +%lums",
                      (unsigned)L, (unsigned long)e, (unsigned long)g,
                      (unsigned long)(HAL_GetTick() - t0));
+            if (out_luma) *out_luma = L;
             return 2;
         }
         L_prev = L;
@@ -512,6 +523,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     }
     QT_TRACE("[QS] ", "verify exit=3 timeout L=%u +%lums",
              (unsigned)L, (unsigned long)(HAL_GetTick() - t0));
+    if (out_luma) *out_luma = L;
     return 3;
 }
 #endif
@@ -637,6 +649,7 @@ static void qs_snapshot_thread(void *argument)
     /* convergence gate: judge from stats instead of the fixed skip wait */
     int verify_exit = 3;
     uint32_t seed_e = 0, seed_g = 0;
+    uint8_t vfy_luma = 0, vfy_tgt = 0;   /* luma/target the gate judged */
     {
         pipe_params_t vp = {0};
         uint32_t fps = 30;
@@ -648,7 +661,7 @@ static void qs_snapshot_thread(void *argument)
         budget_frames = (s_cfg.fast_capture_skip_frames > QS_VERIFY_MIN_BUDGET_FRAMES)
                         ? s_cfg.fast_capture_skip_frames : QS_VERIFY_MIN_BUDGET_FRAMES;
         verify_exit = qs_wait_ae_verified((budget_frames * 1000U) / fps,
-                                          &seed_e, &seed_g);
+                                          &seed_e, &seed_g, &vfy_luma, &vfy_tgt);
         qt_prof_step(&prof, "[QS] snap:vfy ");
     }
 #endif
@@ -690,6 +703,30 @@ static void qs_snapshot_thread(void *argument)
                 QT_TRACE("[QS] ", "ae saved e=%lu g=%lu",
                          (unsigned long)rec.exposure_us,
                          (unsigned long)rec.gain_mdb);
+            }
+        } else if (verify_exit == 3 &&
+                   eff_mode != QS_IMAGE_ISP_MODE_NIGHT &&
+                   vfy_luma > (uint8_t)(vfy_tgt + 2U * QS_VERIFY_TOL)) {
+            /* Bright-side timeout: the restored seed was too dark for this
+             * scene and the AE could not descend in time. Keeping that seed
+             * makes every following wake replay the same blown-out prefix
+             * (field: a unit stayed white on every wake after the first
+             * one). Demote the seed to the bright-friendly low start: the
+             * next wake can only need the fast up-climb (darker scene) or a
+             * small down-step, so the loop ends within one extra wake. */
+            camera_ae_state_record_t rec = {0};
+            uint32_t low_e = EXPOSURE_MIN;
+            uint32_t cap_now = camera_exposure_cap_get();
+            if (cap_now < low_e) low_e = cap_now;
+            rec.magic = CAMERA_AE_STATE_MAGIC;
+            rec.exposure_us = low_e;
+            rec.gain_mdb = 0;
+            if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                                  &rec, sizeof(rec)) != (int)sizeof(rec)) {
+                QT_TRACE("[QS] ", "ae demote fail");
+            } else {
+                QT_TRACE("[QS] ", "ae seed demoted (bright timeout) L=%u e=%lu",
+                         (unsigned)vfy_luma, (unsigned long)low_e);
             }
         } else {
             QT_TRACE("[QS] ", "ae seed kept (verify exit=%d)", verify_exit);
