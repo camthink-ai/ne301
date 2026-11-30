@@ -394,6 +394,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     uint32_t extended_from = 0;
     uint32_t g_prev = 0;
     uint8_t g_stable = 0;   /* consecutive frames with |dG| <= QS_VERIFY_CLAMP_DG */
+    uint32_t exp_ceiling = camera_exposure_ceiling_get();   /* AE-reachable max */
     /* ring of last E/G writes indexed by stats frame id, for attribution */
     struct { uint32_t fid; uint32_t e, g; } ring[8] = {0};
 
@@ -465,7 +466,10 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             if (out_luma) *out_luma = L;
             return 1;
         }
-        /* clamped-accept: exposure at its ceiling, gain STABLE for N frames,
+        /* clamped-accept: exposure at its ceiling (the one the AE can reach
+         * under anti-flicker — comparing against the sensor limit instead made
+         * this exit, and the dark-scene seed saving behind it, unreachable in
+         * the 50Hz day profile), gain STABLE for N frames,
          * and luma settled -> the AE has converged to the best the scene
          * allows. Using gain STABILITY (|dG| <= 500mdb for 3 consecutive
          * stat frames) instead of a fixed gain threshold: field data
@@ -492,7 +496,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             g_prev = g;
         }
         if (have_prev &&
-            e >= camera_exposure_cap_get() &&
+            e >= exp_ceiling &&
             g_stable >= QS_VERIFY_CLAMP_G_STABLE &&
             dl <= QS_VERIFY_CLAMP_DL &&
             L <= (uint8_t)(tgt + 2U * QS_VERIFY_TOL)) {

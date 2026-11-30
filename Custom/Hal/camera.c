@@ -78,6 +78,33 @@ uint32_t camera_exposure_cap_get(void)
     return (cap != 0U) ? cap : OS04C10_EXPOSURE_MAX;
 }
 
+/* Exposure ceiling the AE can actually reach. camera_exposure_cap_get() is the
+ * sensor-level limit, but with anti-flicker active the AE rounds an exposure
+ * that sits more than 5% below the next multiple of the mains period down to
+ * the previous multiple (isp_ae_antiflicker). At 50Hz the 33266us limit is
+ * therefore never written: the AE tops out at 30000us. Any "exposure is at its
+ * ceiling" test must compare against this value, not the sensor limit. */
+uint32_t camera_exposure_ceiling_get(void)
+{
+    ISP_HandleTypeDef *hIsp = CMW_CAMERA_GetISPHandle();
+    ISP_IQParamTypeDef *iq;
+    uint32_t cap = camera_exposure_cap_get();
+    uint32_t period, next;
+
+    if (!hIsp) return cap;
+    iq = ISP_SVC_IQParam_Get(hIsp);
+    if (!iq || iq->AECAlgo.antiFlickerFreq == ANTIFLICKER_NONE) return cap;
+
+    /* same arithmetic as isp_ae_antiflicker() */
+    period = 1000U * 1000U / (2U * (uint32_t)iq->AECAlgo.antiFlickerFreq);
+    if (cap <= period) return cap;
+    next = (1U + cap / period) * period;
+    if ((cap * 100U) < (next * 95U)) {
+        return (cap / period) * period;
+    }
+    return cap;
+}
+
 int camera_stats_get_luma(uint8_t *luma, uint32_t *frame_id)
 {
     ISP_HandleTypeDef *hIsp = CMW_CAMERA_GetISPHandle();
