@@ -461,7 +461,16 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
          * stat frames) instead of a fixed gain threshold: field data
          * (11-10 overnight) showed the AE middleware converges to G~32400
          * in dark scenes — below the sensor's 72000 ceiling — so a fixed
-         * threshold either fired too early or never fired at all. */
+         * threshold either fired too early or never fired at all.
+         * Bright-side guard (field log 11-26): stability alone is NOT
+         * enough — a dark-scene seed restored into a much brighter scene
+         * (PIR wake at 06:00 vs 07:00) starts fully blown out, and the AE
+         * holds still for the first frames, so the 3-frame stability
+         * counter accepted an all-white frame. Only accept when the luma
+         * is on the dark side or near the band (<= target + 2 tolerances);
+         * a blown-out frame then falls through to the adaptive extension,
+         * which is proven to complete the downward climb (~556ms) and
+         * exit=1 with a correct image. */
         dl = (uint8_t)(L_prev > L ? (L_prev - L) : (L - L_prev));
         {
             uint32_t dg = (uint32_t)(g > g_prev ? (g - g_prev) : (g_prev - g));
@@ -475,7 +484,8 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
         if (have_prev &&
             e >= camera_exposure_cap_get() &&
             g_stable >= QS_VERIFY_CLAMP_G_STABLE &&
-            dl <= QS_VERIFY_CLAMP_DL) {
+            dl <= QS_VERIFY_CLAMP_DL &&
+            L <= (uint8_t)(tgt + 2U * QS_VERIFY_TOL)) {
             /* Populate the seed outputs: the AE has converged to a stable
              * ceiling — these values are the best starting point for the
              * next wake. Without this, exit=2 saves (0,0) and the next
