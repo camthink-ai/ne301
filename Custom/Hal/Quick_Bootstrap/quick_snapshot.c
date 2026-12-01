@@ -40,11 +40,25 @@
 #define QS_AE_SEED_NIGHT_G          30000U  /* mdb - 30dB, biased into the dark cluster (field truths 30000~34000); still learned-free fixed start */
 /* ---- adaptive verification budget ----
  * Downward AE convergence is slower than the base skip budget. Past the
- * base budget, keep waiting ONLY while |L-target| keeps shrinking; give up
- * after QS_VERIFY_EXT_STALL consecutive non-improving samples. Hard cap
- * bounds the worst wake. */
+ * base budget, keep waiting ONLY while |L-target| keeps shrinking (or while
+ * the luma is pinned and the AE is still taking coarse steps, see below);
+ * give up after QS_VERIFY_EXT_STALL consecutive non-improving samples. Hard
+ * cap bounds the worst wake. */
 #define QS_VERIFY_EXT_MAX_MS        3000U
 #define QS_VERIFY_EXT_STALL         3U
+/* Hidden progress: a blown-out or black frame cannot show that the AE is
+ * stepping (the luma stays pinned until the frame leaves saturation), so a
+ * coarse E/G step between samples counts as progress too - but only up to
+ * this point measured from gate start. Field log 11-30: a 45dB dark seed
+ * restored into a bright scene, luma pinned at 245 while the gain dropped
+ * ~2dB/frame; the gate quit at the 337ms base budget, ~200ms before the
+ * frame left saturation, and captured the white frame. */
+#define QS_VERIFY_PINNED_MAX_MS     800U
+/* What counts as "the AE is still stepping": a gain step of at least this
+ * between two samples (fine settling steps are 300..500mdb and must NOT
+ * count), or an exposure step of at least this share of the previous one. */
+#define QS_VERIFY_AE_MOVE_DG       1000U  /* mdb */
+#define QS_VERIFY_AE_MOVE_DE_PCT     20U  /* % */
 #include "quick_trace.h"
 #include "cmsis_os2.h"
 #include "dev_manager.h"
@@ -393,6 +407,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     uint32_t stall = 0;
     uint32_t extended_from = 0;
     uint32_t g_prev = 0;
+    uint32_t e_prev = 0;    /* previous sample's AE exposure (hidden-progress test) */
     uint8_t g_stable = 0;   /* consecutive frames with |dG| <= QS_VERIFY_CLAMP_DG */
     uint32_t exp_ceiling = camera_exposure_ceiling_get();   /* AE-reachable max */
     /* ring of last E/G writes indexed by stats frame id, for attribution */
@@ -434,6 +449,11 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
         d = (int32_t)L - (int32_t)tgt;
         if (d < 0) d = -d;
         if (have_prev) {
+            uint32_t dg_step = (uint32_t)(g > g_prev ? (g - g_prev) : (g_prev - g));
+            uint32_t de_step = (uint32_t)(e > e_prev ? (e - e_prev) : (e_prev - e));
+            int ae_stepping = (dg_step >= QS_VERIFY_AE_MOVE_DG) ||
+                              (de_step >= e_prev / (100U / QS_VERIFY_AE_MOVE_DE_PCT));
+
             if (d < d_prev) {
                 stall = 0;
                 if (elapsed >= budget_ms && !extended_from) {
@@ -441,11 +461,26 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
                     QT_TRACE("[QS] ", "verify extend (converging) L=%u",
                              (unsigned)L);
                 }
+            } else if (L == L_prev && ae_stepping &&
+                       elapsed < QS_VERIFY_PINNED_MAX_MS) {
+                /* Hidden progress: the luma is pinned (blown-out or black
+                 * frame) while the AE is still taking coarse steps. The image
+                 * cannot change until the frame leaves saturation, so keep
+                 * the gate alive until it does; from there on the regular
+                 * tracker takes over. Bounded by QS_VERIFY_PINNED_MAX_MS so
+                 * a scene that never leaves saturation still gives up. */
+                stall = 0;
+                if (elapsed >= budget_ms && !extended_from) {
+                    extended_from = 1;
+                    QT_TRACE("[QS] ", "verify extend (ae stepping, L pinned) L=%u e=%lu g=%lu",
+                             (unsigned)L, (unsigned long)e, (unsigned long)g);
+                }
             } else {
                 stall++;
             }
         }
         d_prev = d;
+        e_prev = e;
 
         /* in-band: same criterion family as the AE loop fine band */
         if (L >= (uint8_t)((tgt > QS_VERIFY_TOL) ? (tgt - QS_VERIFY_TOL) : 0) &&
