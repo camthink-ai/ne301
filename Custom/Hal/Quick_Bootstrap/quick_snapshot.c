@@ -40,11 +40,25 @@
 #define QS_AE_SEED_NIGHT_G          30000U  /* mdb - 30dB, biased into the dark cluster (field truths 30000~34000); still learned-free fixed start */
 /* ---- adaptive verification budget ----
  * Downward AE convergence is slower than the base skip budget. Past the
- * base budget, keep waiting ONLY while |L-target| keeps shrinking; give up
- * after QS_VERIFY_EXT_STALL consecutive non-improving samples. Hard cap
- * bounds the worst wake. */
+ * base budget, keep waiting ONLY while |L-target| keeps shrinking (or while
+ * the luma is pinned and the AE is still taking coarse steps, see below);
+ * give up after QS_VERIFY_EXT_STALL consecutive non-improving samples. Hard
+ * cap bounds the worst wake. */
 #define QS_VERIFY_EXT_MAX_MS        3000U
 #define QS_VERIFY_EXT_STALL         3U
+/* Hidden progress: a blown-out or black frame cannot show that the AE is
+ * stepping (the luma stays pinned until the frame leaves saturation), so a
+ * coarse E/G step between samples counts as progress too - but only up to
+ * this point measured from gate start. Field log 11-30: a 45dB dark seed
+ * restored into a bright scene, luma pinned at 245 while the gain dropped
+ * ~2dB/frame; the gate quit at the 337ms base budget, ~200ms before the
+ * frame left saturation, and captured the white frame. */
+#define QS_VERIFY_PINNED_MAX_MS     800U
+/* What counts as "the AE is still stepping": a gain step of at least this
+ * between two samples (fine settling steps are 300..500mdb and must NOT
+ * count), or an exposure step of at least this share of the previous one. */
+#define QS_VERIFY_AE_MOVE_DG       1000U  /* mdb */
+#define QS_VERIFY_AE_MOVE_DE_PCT     20U  /* % */
 #include "quick_trace.h"
 #include "cmsis_os2.h"
 #include "dev_manager.h"
@@ -376,9 +390,14 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
  * the values that produced the verified frame (written ~QS_SENSOR_DELAY
  * frames earlier), NOT the AE's latest write — the AE gain limit-cycle
  * keeps moving between write and effect, a "latest-write" seed lands at a
- * random cycle phase and alternates the next wake's starting point. */
+ * random cycle phase and alternates the next wake's starting point.
+ *
+ * out_luma / out_tgt (nullable) publish what the gate judged: the luma of
+ * the last stats sample and the AE target it was compared against. The
+ * caller uses them to qualify a timeout (bright-side seed demotion). */
 static int qs_wait_ae_verified(uint32_t budget_ms,
-                               uint32_t *seed_e, uint32_t *seed_g)
+                               uint32_t *seed_e, uint32_t *seed_g,
+                               uint8_t *out_luma, uint8_t *out_tgt)
 {
     uint32_t t0 = HAL_GetTick();
     uint8_t tgt = 0, L = 0, L_prev = 0;
@@ -388,14 +407,20 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     uint32_t stall = 0;
     uint32_t extended_from = 0;
     uint32_t g_prev = 0;
+    uint32_t e_prev = 0;    /* previous sample's AE exposure (hidden-progress test) */
     uint8_t g_stable = 0;   /* consecutive frames with |dG| <= QS_VERIFY_CLAMP_DG */
+    uint32_t exp_ceiling = camera_exposure_ceiling_get();   /* AE-reachable max */
     /* ring of last E/G writes indexed by stats frame id, for attribution */
     struct { uint32_t fid; uint32_t e, g; } ring[8] = {0};
+
+    if (out_luma) *out_luma = 0;
+    if (out_tgt) *out_tgt = 0;
 
     if (camera_ae_get_target(&tgt) != AICAM_OK) {
         QT_TRACE("[QS] ", "verify: no target, fall through");
         return 3;
     }
+    if (out_tgt) *out_tgt = tgt;
     QT_TRACE("[QS] ", "verify begin tgt=%u budget=%lums",
              (unsigned)tgt, (unsigned long)budget_ms);
 
@@ -424,6 +449,11 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
         d = (int32_t)L - (int32_t)tgt;
         if (d < 0) d = -d;
         if (have_prev) {
+            uint32_t dg_step = (uint32_t)(g > g_prev ? (g - g_prev) : (g_prev - g));
+            uint32_t de_step = (uint32_t)(e > e_prev ? (e - e_prev) : (e_prev - e));
+            int ae_stepping = (dg_step >= QS_VERIFY_AE_MOVE_DG) ||
+                              (de_step >= e_prev / (100U / QS_VERIFY_AE_MOVE_DE_PCT));
+
             if (d < d_prev) {
                 stall = 0;
                 if (elapsed >= budget_ms && !extended_from) {
@@ -431,11 +461,26 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
                     QT_TRACE("[QS] ", "verify extend (converging) L=%u",
                              (unsigned)L);
                 }
+            } else if (L == L_prev && ae_stepping &&
+                       elapsed < QS_VERIFY_PINNED_MAX_MS) {
+                /* Hidden progress: the luma is pinned (blown-out or black
+                 * frame) while the AE is still taking coarse steps. The image
+                 * cannot change until the frame leaves saturation, so keep
+                 * the gate alive until it does; from there on the regular
+                 * tracker takes over. Bounded by QS_VERIFY_PINNED_MAX_MS so
+                 * a scene that never leaves saturation still gives up. */
+                stall = 0;
+                if (elapsed >= budget_ms && !extended_from) {
+                    extended_from = 1;
+                    QT_TRACE("[QS] ", "verify extend (ae stepping, L pinned) L=%u e=%lu g=%lu",
+                             (unsigned)L, (unsigned long)e, (unsigned long)g);
+                }
             } else {
                 stall++;
             }
         }
         d_prev = d;
+        e_prev = e;
 
         /* in-band: same criterion family as the AE loop fine band */
         if (L >= (uint8_t)((tgt > QS_VERIFY_TOL) ? (tgt - QS_VERIFY_TOL) : 0) &&
@@ -453,15 +498,28 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             QT_TRACE("[QS] ", "verify exit=1 inband L=%u e=%lu g=%lu +%lums",
                      (unsigned)L, (unsigned long)e, (unsigned long)g,
                      (unsigned long)(HAL_GetTick() - t0));
+            if (out_luma) *out_luma = L;
             return 1;
         }
-        /* clamped-accept: exposure at its ceiling, gain STABLE for N frames,
+        /* clamped-accept: exposure at its ceiling (the one the AE can reach
+         * under anti-flicker — comparing against the sensor limit instead made
+         * this exit, and the dark-scene seed saving behind it, unreachable in
+         * the 50Hz day profile), gain STABLE for N frames,
          * and luma settled -> the AE has converged to the best the scene
          * allows. Using gain STABILITY (|dG| <= 500mdb for 3 consecutive
          * stat frames) instead of a fixed gain threshold: field data
          * (11-10 overnight) showed the AE middleware converges to G~32400
          * in dark scenes — below the sensor's 72000 ceiling — so a fixed
-         * threshold either fired too early or never fired at all. */
+         * threshold either fired too early or never fired at all.
+         * Bright-side guard (field log 11-26): stability alone is NOT
+         * enough — a dark-scene seed restored into a much brighter scene
+         * (PIR wake at 06:00 vs 07:00) starts fully blown out, and the AE
+         * holds still for the first frames, so the 3-frame stability
+         * counter accepted an all-white frame. Only accept when the luma
+         * is on the dark side or near the band (<= target + 2 tolerances);
+         * a blown-out frame then falls through to the adaptive extension,
+         * which is proven to complete the downward climb (~556ms) and
+         * exit=1 with a correct image. */
         dl = (uint8_t)(L_prev > L ? (L_prev - L) : (L - L_prev));
         {
             uint32_t dg = (uint32_t)(g > g_prev ? (g - g_prev) : (g_prev - g));
@@ -473,9 +531,10 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             g_prev = g;
         }
         if (have_prev &&
-            e >= camera_exposure_cap_get() &&
+            e >= exp_ceiling &&
             g_stable >= QS_VERIFY_CLAMP_G_STABLE &&
-            dl <= QS_VERIFY_CLAMP_DL) {
+            dl <= QS_VERIFY_CLAMP_DL &&
+            L <= (uint8_t)(tgt + 2U * QS_VERIFY_TOL)) {
             /* Populate the seed outputs: the AE has converged to a stable
              * ceiling — these values are the best starting point for the
              * next wake. Without this, exit=2 saves (0,0) and the next
@@ -493,6 +552,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
             QT_TRACE("[QS] ", "verify exit=2 clamp L=%u e=%lu g=%lu +%lums",
                      (unsigned)L, (unsigned long)e, (unsigned long)g,
                      (unsigned long)(HAL_GetTick() - t0));
+            if (out_luma) *out_luma = L;
             return 2;
         }
         L_prev = L;
@@ -502,6 +562,7 @@ static int qs_wait_ae_verified(uint32_t budget_ms,
     }
     QT_TRACE("[QS] ", "verify exit=3 timeout L=%u +%lums",
              (unsigned)L, (unsigned long)(HAL_GetTick() - t0));
+    if (out_luma) *out_luma = L;
     return 3;
 }
 #endif
@@ -627,6 +688,7 @@ static void qs_snapshot_thread(void *argument)
     /* convergence gate: judge from stats instead of the fixed skip wait */
     int verify_exit = 3;
     uint32_t seed_e = 0, seed_g = 0;
+    uint8_t vfy_luma = 0, vfy_tgt = 0;   /* luma/target the gate judged */
     {
         pipe_params_t vp = {0};
         uint32_t fps = 30;
@@ -638,7 +700,7 @@ static void qs_snapshot_thread(void *argument)
         budget_frames = (s_cfg.fast_capture_skip_frames > QS_VERIFY_MIN_BUDGET_FRAMES)
                         ? s_cfg.fast_capture_skip_frames : QS_VERIFY_MIN_BUDGET_FRAMES;
         verify_exit = qs_wait_ae_verified((budget_frames * 1000U) / fps,
-                                          &seed_e, &seed_g);
+                                          &seed_e, &seed_g, &vfy_luma, &vfy_tgt);
         qt_prof_step(&prof, "[QS] snap:vfy ");
     }
 #endif
@@ -680,6 +742,30 @@ static void qs_snapshot_thread(void *argument)
                 QT_TRACE("[QS] ", "ae saved e=%lu g=%lu",
                          (unsigned long)rec.exposure_us,
                          (unsigned long)rec.gain_mdb);
+            }
+        } else if (verify_exit == 3 &&
+                   eff_mode != QS_IMAGE_ISP_MODE_NIGHT &&
+                   vfy_luma > (uint8_t)(vfy_tgt + 2U * QS_VERIFY_TOL)) {
+            /* Bright-side timeout: the restored seed was too dark for this
+             * scene and the AE could not descend in time. Keeping that seed
+             * makes every following wake replay the same blown-out prefix
+             * (field: a unit stayed white on every wake after the first
+             * one). Demote the seed to the bright-friendly low start: the
+             * next wake can only need the fast up-climb (darker scene) or a
+             * small down-step, so the loop ends within one extra wake. */
+            camera_ae_state_record_t rec = {0};
+            uint32_t low_e = EXPOSURE_MIN;
+            uint32_t cap_now = camera_exposure_cap_get();
+            if (cap_now < low_e) low_e = cap_now;
+            rec.magic = CAMERA_AE_STATE_MAGIC;
+            rec.exposure_us = low_e;
+            rec.gain_mdb = 0;
+            if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                                  &rec, sizeof(rec)) != (int)sizeof(rec)) {
+                QT_TRACE("[QS] ", "ae demote fail");
+            } else {
+                QT_TRACE("[QS] ", "ae seed demoted (bright timeout) L=%u e=%lu",
+                         (unsigned)vfy_luma, (unsigned long)low_e);
             }
         } else {
             QT_TRACE("[QS] ", "ae seed kept (verify exit=%d)", verify_exit);

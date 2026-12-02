@@ -246,5 +246,9 @@ int camera_ae_get_target(uint8_t *target);
  * driver default. Returns effective cap (default when override is 0). */
 int camera_exposure_cap_set(uint32_t cap_us);
 uint32_t camera_exposure_cap_get(void);
+/* Highest exposure the AE can actually write: the cap above, rounded down to
+ * the mains-period multiple the anti-flicker logic enforces (equal to the cap
+ * when anti-flicker is off or the cap is already reachable). */
+uint32_t camera_exposure_ceiling_get(void);
 
 #endif
