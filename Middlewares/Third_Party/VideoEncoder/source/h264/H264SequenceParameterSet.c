@@ -417,8 +417,17 @@ static void WriteVui(stream_s * strm, vui_t * vui, i32 numRefFrames)
         COMMENT("unspecified video_format");
         H264NalBits(strm, 1, 1);
         COMMENT("video_full_range_flag");
-        H264NalBits(strm, 0, 1);
+        H264NalBits(strm, 1, 1);
         COMMENT("colour_description_present_flag");
+        /* Primaries/transfer stay BT.709 (value 1), matching sRGB/JPEG.
+         * Matrix is SMPTE 170M / BT.601 (value 6) so players unpack with
+         * BT.601 rather than defaulting to BT.709 at >=720p. */
+        H264NalBits(strm, 1, 8);
+        COMMENT("colour_primaries");
+        H264NalBits(strm, 1, 8);
+        COMMENT("transfer_characteristics");
+        H264NalBits(strm, 6, 8);
+        COMMENT("matrix_coefficients");
     }
     else
     {

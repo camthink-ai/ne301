@@ -419,6 +419,20 @@ static int ENC_H264_Init(enc_t *enc)
         return ret;
     }
     cfg.inputType = enc->params.input_type;
+    if (cfg.inputType == H264ENC_RGB565 || cfg.inputType == H264ENC_BGR565) {
+        /* VENC zero-fills RGB565 (G max 252 vs R/B max 248) and truncates
+         * Cb/Cr downward, creating a ~+3 green cast vs JPEG capture. Scaling
+         * coeffB to 37100 (A+B+C=64193<=65536) with standard BT.601 E/F
+         * cancels the cast in hardware across mid-to-high tones with zero CPU cost. */
+        cfg.colorConversion.type   = H264ENC_RGBTOYUV_USER_DEFINED;
+        cfg.colorConversion.coeffA = 19589;
+        cfg.colorConversion.coeffB = 37100;
+        cfg.colorConversion.coeffC = 7504;
+        cfg.colorConversion.coeffE = 37008;
+        cfg.colorConversion.coeffF = 46740;
+    } else {
+        cfg.colorConversion.type   = H264ENC_RGBTOYUV_BT601;
+    }
     ret = H264EncSetPreProcessing(p_ctx->hdl, &cfg);
     if(ret != H264ENC_OK){
         return ret;
@@ -430,6 +444,9 @@ static int ENC_H264_Init(enc_t *enc)
         return ret;
     }
     ctrl.idrHeader = 1;
+    /* RGB conversion writes full-range 0..255 Y/Cb/Cr. Flag it in SPS VUI
+     * so browsers do not unpack as limited-range 16..235. */
+    ctrl.videoFullRange = 1;
     ret = H264EncSetCodingCtrl(p_ctx->hdl, &ctrl);
     if(ret != H264ENC_OK){
         return ret;
