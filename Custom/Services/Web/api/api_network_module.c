@@ -77,6 +77,30 @@ static communication_type_t network_comm_type_from_string(const char *str)
     return communication_type_from_string(str);
 }
 
+/**
+ * @brief Keep manual preferred_type in sync after a direct sub-page connect.
+ *
+ * Switching types on Web leaves preferred_type unchanged until the target
+ * interface actually connects. If the user is in manual selection mode and
+ * subsequently connects via a per-interface endpoint (WiFi/Cellular/PoE),
+ * update preferred_type so sleep/reboot wakeups follow the newly connected
+ * interface instead of staying pinned on the previous one.
+ */
+static void network_sync_manual_preferred_after_connect(communication_type_t type)
+{
+    if (type == COMM_TYPE_NONE || type >= COMM_TYPE_MAX) {
+        return;
+    }
+    (void)communication_set_selected_type(type);
+    if (communication_get_preferred_type() != COMM_TYPE_NONE ||
+        !communication_get_auto_priority()) {
+        if (communication_get_preferred_type() != type ||
+            communication_get_auto_priority()) {
+            (void)communication_set_preferred_type(type);
+        }
+    }
+}
+
 static const char* get_security_type_string(wireless_security_t security) {
     switch (security) {
         case WIRELESS_OPEN:
@@ -806,6 +830,7 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     network_service_config_t network_service_config;
     aicam_result_t result = json_config_get_network_service_config(&network_service_config);
     if (result != AICAM_OK) {
+        cJSON_Delete(request_json);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to get network service configuration");
     }
     
@@ -885,6 +910,7 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
         //update to web server
         result = web_server_ap_sleep_timer_update(ap_sleep_time);
         if (result != AICAM_OK) {
+            cJSON_Delete(request_json);
             return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set AP sleep time");
         }
     }
@@ -988,7 +1014,11 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     else {
         result = communication_configure_interface(if_name, &config);
         if (result != AICAM_OK) {
+            cJSON_Delete(request_json);
             return api_response_error(ctx, API_BUSINESS_ERROR_NETWORK_TIMEOUT, "Failed to configure WiFi interface");
+        }
+        if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
+            network_sync_manual_preferred_after_connect(COMM_TYPE_WIFI);
         }
     }
 
@@ -996,6 +1026,7 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     if (strcmp(interface_str, "ap") == 0) {
         result = json_config_set_network_service_config(&network_service_config);
         if (result != AICAM_OK) {
+            cJSON_Delete(request_json);
             return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set network service configuration");
         }
     }
@@ -1011,16 +1042,15 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
         }
     }
 
-
-    cJSON_Delete(request_json);
-    
     if (result != AICAM_OK) {
+        cJSON_Delete(request_json);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to configure WiFi interface");
     }
     
-    // Create response
+    // Create response (keep request_json alive while reading interface_str/ssid)
     cJSON* response_json = cJSON_CreateObject();
     if (!response_json) {
+        cJSON_Delete(request_json);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to create response");
     }
     
@@ -1036,6 +1066,8 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
         cJSON_AddStringToObject(response_json, "ip_address", network_service_config.wifi_ap_ip);
         cJSON_AddStringToObject(response_json, "netmask", network_service_config.wifi_ap_netmask);
     }
+
+    cJSON_Delete(request_json);
     
     char* json_string = cJSON_Print(response_json);
     cJSON_Delete(response_json);
@@ -3115,16 +3147,20 @@ aicam_result_t network_comm_prefer_handler(http_handler_context_t *ctx) {
         cJSON* type_item = cJSON_GetObjectItem(request_json, "preferred_type");
         if (type_item && cJSON_IsString(type_item)) {
             const char* type_str = cJSON_GetStringValue(type_item);
-            communication_type_t target = communication_type_from_string(type_str);
+            communication_type_t target = network_comm_type_from_string(type_str);
             communication_set_preferred_type(target);
-            cJSON_AddStringToObject(response_json, "preferred_type", communication_type_to_string(target));
+            cJSON_AddStringToObject(response_json, "preferred_type", network_comm_type_api_string(target));
         }
         
         // Extract auto priority setting
         cJSON* auto_priority_item = cJSON_GetObjectItem(request_json, "auto_priority");
         if (auto_priority_item && cJSON_IsBool(auto_priority_item)) {
             aicam_bool_t auto_priority = cJSON_IsTrue(auto_priority_item) ? AICAM_TRUE : AICAM_FALSE;
-            communication_set_auto_priority(auto_priority);
+            if (!type_item && auto_priority == AICAM_TRUE) {
+                communication_set_preferred_type(COMM_TYPE_NONE);
+            } else if (auto_priority != communication_get_auto_priority()) {
+                communication_set_auto_priority(auto_priority);
+            }
             cJSON_AddBoolToObject(response_json, "auto_priority", auto_priority);
         }
         
@@ -3442,6 +3478,9 @@ aicam_result_t network_cellular_connect_handler(http_handler_context_t *ctx) {
     }
     
     aicam_result_t result = communication_cellular_connect();
+    if (result == AICAM_OK) {
+        network_sync_manual_preferred_after_connect(COMM_TYPE_CELLULAR);
+    }
     
     cJSON* response_json = cJSON_CreateObject();
     if (!response_json) {
@@ -3772,6 +3811,9 @@ aicam_result_t network_poe_connect_handler(http_handler_context_t *ctx) {
     }
     
     aicam_result_t result = communication_poe_connect();
+    if (result == AICAM_OK) {
+        network_sync_manual_preferred_after_connect(COMM_TYPE_POE);
+    }
     
     cJSON* response_json = cJSON_CreateObject();
     if (!response_json) {

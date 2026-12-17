@@ -3482,13 +3482,7 @@ static void check_and_handle_hardware_change(void)
                      communication_type_to_string(sel));
 
         if (g_communication_service.preferred_type == sel) {
-            g_communication_service.preferred_type = COMM_TYPE_NONE;
-            g_communication_service.config.preferred_type = COMM_TYPE_NONE;
-            network_service_config_t net_cfg;
-            if (json_config_get_network_service_config(&net_cfg) == AICAM_OK) {
-                net_cfg.preferred_comm_type = (uint32_t)COMM_TYPE_NONE;
-                json_config_set_network_service_config(&net_cfg);
-            }
+            (void)communication_set_preferred_type(COMM_TYPE_NONE);
             LOG_SVC_INFO("Cleared stale preferred type (was %s)", communication_type_to_string(sel));
         }
 
@@ -4437,7 +4431,28 @@ aicam_result_t communication_switch_type_sync(communication_type_t type,
     
     switch (type) {
         case COMM_TYPE_WIFI:
+            if (g_communication_service.known_network_count == 0) {
+                /* No saved WiFi credentials yet: mirror HaLow unprovisioned
+                 * switch — keep WiFi selected for configuration without
+                 * blocking for timeout_ms or pinning preferred_type. */
+                result->success = AICAM_TRUE;
+                result->switch_time_ms = rtc_get_uptime_ms() - start_time;
+                LOG_SVC_INFO("WiFi has no saved network; selected for configuration");
+                return AICAM_OK;
+            }
             connect_result = try_connect_known_networks(scan_before_connect, AICAM_FALSE);
+            if (connect_result != AICAM_OK && !communication_is_type_connected(COMM_TYPE_WIFI)) {
+                /* try_connect_known_networks() is synchronous and already
+                 * stopped STA on failure; return immediately so the user can
+                 * configure/connect on the WiFi page without waiting timeout_ms. */
+                snprintf(result->error_message, sizeof(result->error_message),
+                         "Connection failed for wifi (type selected for configuration)");
+                result->switch_time_ms = rtc_get_uptime_ms() - start_time;
+                result->success = AICAM_TRUE;
+                LOG_SVC_WARN("WiFi known-network connect failed (%d); selected for UI configuration",
+                             connect_result);
+                return AICAM_OK;
+            }
             break;
 
 #if NETIF_WIFI_HALOW_IS_ENABLE
@@ -4608,17 +4623,21 @@ aicam_result_t communication_set_preferred_type(communication_type_t type)
         return AICAM_ERROR_NOT_INITIALIZED;
     }
     
+    aicam_bool_t auto_priority = (type == COMM_TYPE_NONE) ? AICAM_TRUE : AICAM_FALSE;
     g_communication_service.preferred_type = type;
     g_communication_service.config.preferred_type = type;
+    g_communication_service.config.enable_auto_priority = auto_priority;
     
     // Save to NVS
     network_service_config_t net_cfg;
     if (json_config_get_network_service_config(&net_cfg) == AICAM_OK) {
         net_cfg.preferred_comm_type = (uint32_t)type;
+        net_cfg.enable_auto_priority = auto_priority;
         json_config_set_network_service_config(&net_cfg);
     }
     
-    LOG_SVC_INFO("Preferred communication type set to: %s", communication_type_to_string(type));
+    LOG_SVC_INFO("Preferred communication type set to: %s (auto_priority=%d)",
+                 communication_type_to_string(type), auto_priority);
     
     return AICAM_OK;
 }
