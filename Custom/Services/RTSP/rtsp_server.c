@@ -169,15 +169,16 @@ static uint32_t base64_encode(const uint8_t *in, uint32_t in_len,
     uint32_t i = 0, j = 0;
 
     while (i < in_len && j + 4 < out_size) {
+        uint32_t rem = in_len - i;
         uint32_t a = in[i++];
-        uint32_t b = (i < in_len) ? in[i++] : 0;
-        uint32_t c = (i < in_len) ? in[i++] : 0;
+        uint32_t b = (rem > 1) ? in[i++] : 0;
+        uint32_t c = (rem > 2) ? in[i++] : 0;
         uint32_t triple = (a << 16) | (b << 8) | c;
 
         out[j++] = b64[(triple >> 18) & 0x3F];
         out[j++] = b64[(triple >> 12) & 0x3F];
-        out[j++] = (i > in_len + 1) ? '=' : b64[(triple >> 6) & 0x3F];
-        out[j++] = (i > in_len) ? '=' : b64[triple & 0x3F];
+        out[j++] = (rem > 1) ? b64[(triple >> 6) & 0x3F] : '=';
+        out[j++] = (rem > 2) ? b64[triple & 0x3F] : '=';
     }
     out[j] = '\0';
     return j;
@@ -194,21 +195,28 @@ aicam_result_t rtsp_generate_sdp(char *sdp_buf, uint32_t buf_size,
     static char pps_b64[256];
     char profile_level_id[8] = {0};
 
+    sps_b64[0] = '\0';
+    pps_b64[0] = '\0';
+
+    /* RFC 6184 §8.1: sprop-parameter-sets carries complete base64-encoded NAL
+     * units INCLUDING the 1-byte NAL header (0x27/0x67 for SPS, 0x28/0x68 for
+     * PPS). video_stream_hub already strips the Annex-B start code. */
     if (sps_data && sps_size >= 4) {
-        base64_encode(sps_data + 1, sps_size - 1, sps_b64, sizeof(sps_b64));
+        base64_encode(sps_data, sps_size, sps_b64, sizeof(sps_b64));
         /* profile-level-id from SPS: 3 bytes after forbidden_zero_bit+nal_ref_idc */
         snprintf(profile_level_id, sizeof(profile_level_id),
                  "%02X%02X%02X", sps_data[1], sps_data[2], sps_data[3]);
     }
 
     if (pps_data && pps_size >= 1) {
-        base64_encode(pps_data + 1, pps_size - 1, pps_b64, sizeof(pps_b64));
+        base64_encode(pps_data, pps_size, pps_b64, sizeof(pps_b64));
     }
 
     int len = snprintf(sdp_buf, buf_size,
         "v=0\r\n"
         "o=- 0 0 IN IP4 %s\r\n"
         "s=NE301 RTSP Stream\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
         "t=0 0\r\n"
         "m=video 0 RTP/AVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
@@ -381,11 +389,13 @@ static aicam_result_t handle_describe(rtsp_client_t *client, const char *cseq,
         "RTSP/1.0 200 OK\r\n"
         "CSeq: %s\r\n"
         "Content-Type: application/sdp\r\n"
-        "Content-Base: rtsp://%s/live/\r\n"
+        "Content-Base: rtsp://%s:%u/live/\r\n"
         "Content-Length: %lu\r\n"
         "\r\n"
         "%s",
-        cseq ? cseq : "0", ip_str, sdp_len, sdp);
+        cseq ? cseq : "0", ip_str,
+        (unsigned)rtsp_service_get_listen_port(),
+        sdp_len, sdp);
 
     send_response(client->tcp_socket, resp, len);
     free(resp);

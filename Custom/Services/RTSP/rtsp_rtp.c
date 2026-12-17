@@ -6,6 +6,7 @@
 #include "rtsp_rtp.h"
 #include "rtsp_service.h"
 #include "debug.h"
+#include "cmsis_os2.h"
 #include <string.h>
 #include "lwip/sockets.h"
 #include <errno.h>
@@ -90,17 +91,30 @@ static aicam_result_t rtp_sendto(rtsp_client_t *client,
     addr.sin_port = htons(client->client_rtp_port);
     addr.sin_addr = client->client_addr.sin_addr;
 
-    int ret = sendto(client->rtp_socket, packet, size, 0,
-                     (struct sockaddr *)&addr, sizeof(addr));
-    if (ret < 0) {
-        LOG_SVC_ERROR("RTSP RTP: sendto failed ret=%d size=%lu dst=%s:%u sock=%d",
-                      ret, (unsigned long)size,
+    /* Retry transiently when the lower-layer TX pool (Wi-Fi 5-block DATA_TX
+     * pool -> ERR_IF -> errno -1, or USB RNDIS TX queue -> ERR_BUF -> ENOBUFS)
+     * is momentarily full during an IDR burst. */
+    for (int attempt = 0; attempt < 5; attempt++) {
+        int ret = sendto(client->rtp_socket, packet, size, 0,
+                         (struct sockaddr *)&addr, sizeof(addr));
+        if (ret >= 0) {
+            return AICAM_OK;
+        }
+        int err = errno;
+        if (attempt < 4 &&
+            (err == ENOBUFS || err == ENOMEM || err == EAGAIN ||
+             err == EWOULDBLOCK || err == EIO || err == -1)) {
+            osDelay(2);
+            continue;
+        }
+        LOG_SVC_ERROR("RTSP RTP: sendto failed ret=%d errno=%d size=%lu dst=%s:%u sock=%d",
+                      ret, err, (unsigned long)size,
                       inet_ntoa(addr.sin_addr), client->client_rtp_port,
                       client->rtp_socket);
         return AICAM_ERROR;
     }
 
-    return AICAM_OK;
+    return AICAM_ERROR;
 }
 
 /* ==================== Public API ==================== */
@@ -154,6 +168,7 @@ aicam_result_t rtsp_rtp_send_fu_a(rtsp_client_t *client,
     uint32_t max_chunk = RTP_MAX_PAYLOAD - 2;  /* minus FU indicator + FU header */
     uint32_t offset = 0;
     uint8_t first = 1;
+    uint32_t udp_burst = 0;
 
     while (offset < payload_size) {
         uint32_t chunk = payload_size - offset;
@@ -182,6 +197,12 @@ aicam_result_t rtsp_rtp_send_fu_a(rtsp_client_t *client,
         aicam_result_t ret = rtp_sendto(client, s_rtp_tx_buf, pkt_size);
         if (ret != AICAM_OK) {
             return ret;
+        }
+
+        /* Micro-pace UDP FU-A bursts so a large IDR does not flood the 5-block
+         * Wi-Fi DATA_TX_POOL or USB RNDIS TX queue in <1 ms. */
+        if (!client->interleaved && !last && (++udp_burst % 4U) == 0U) {
+            osDelay(1);
         }
 
         offset += chunk;

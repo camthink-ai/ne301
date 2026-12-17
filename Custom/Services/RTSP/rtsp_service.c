@@ -84,6 +84,7 @@ static rtsp_service_ctx_t g_rtsp_ctx;
 typedef struct {
     uint8_t *data;
     uint32_t size;
+    uint32_t capture_tick;
     aicam_bool_t is_keyframe;
     aicam_bool_t valid;
 } rtsp_frame_entry_t;
@@ -149,6 +150,9 @@ static aicam_result_t send_queue_push(const uint8_t *data, uint32_t size,
     if (size > RTSP_MAX_FRAME_SIZE) {
         return AICAM_ERROR_INVALID_PARAM;
     }
+    if (!s_send_q.mutex || !s_send_q.sem_data) {
+        return AICAM_OK;
+    }
     osMutexAcquire(s_send_q.mutex, osWaitForever);
     uint32_t write_pos = s_send_q.head % RTSP_SEND_QUEUE_SIZE;
     rtsp_frame_entry_t *entry = &s_send_q.frames[write_pos];
@@ -158,6 +162,7 @@ static aicam_result_t send_queue_push(const uint8_t *data, uint32_t size,
     }
     memcpy(entry->data, data, size);
     entry->size = size;
+    entry->capture_tick = osKernelGetTickCount();
     entry->is_keyframe = is_keyframe;
     entry->valid = AICAM_TRUE;
     s_send_q.head++;
@@ -282,6 +287,22 @@ aicam_result_t rtsp_service_start(void)
      * stop, wait for it to exit.  The task closes all sockets itself before
      * returning, so we don't touch any sockets here.  Use polling instead
      * of osThreadJoin to avoid blocking forever if the task is stuck. */
+    if (s_send_task_handle) {
+        LOG_SVC_WARN("RTSP: stale send task found, cleaning up");
+        g_rtsp_ctx.running = AICAM_FALSE;
+        uint32_t wait_start = osKernelGetTickCount();
+        do {
+            osDelay(50);
+            osThreadState_t state = osThreadGetState(s_send_task_handle);
+            if (state == osThreadTerminated || state == osThreadInactive) {
+                break;
+            }
+        } while ((osKernelGetTickCount() - wait_start) < 1500);
+        osThreadTerminate(s_send_task_handle);
+        s_send_task_handle = NULL;
+    }
+    send_queue_deinit();
+
     if (g_rtsp_ctx.server_task_handle) {
         LOG_SVC_WARN("RTSP: stale server task found, cleaning up");
         g_rtsp_ctx.running = AICAM_FALSE;
@@ -476,10 +497,20 @@ aicam_result_t rtsp_service_stop(void)
     }
     osMutexRelease(g_rtsp_ctx.mutex);
 
-    /* Join the send task first (running=FALSE above ends its loop) and
-     * release its queue buffers. */
+    /* Wait for the send task to exit cleanly, then terminate/delete it so
+     * ThreadX releases its TCB and static stack registration before the next
+     * rtsp_service_start() (omitting osThreadTerminate made every restart
+     * fail with "RTSP: failed to create send task"). */
     if (s_send_task_handle) {
-        osDelay(150); /* pop timeout is 100 ms */
+        uint32_t wait_start = osKernelGetTickCount();
+        do {
+            osDelay(50);
+            osThreadState_t state = osThreadGetState(s_send_task_handle);
+            if (state == osThreadTerminated || state == osThreadInactive) {
+                break;
+            }
+        } while ((osKernelGetTickCount() - wait_start) < 1500);
+        osThreadTerminate(s_send_task_handle);
         s_send_task_handle = NULL;
     }
     send_queue_deinit();
@@ -594,6 +625,9 @@ static void rtsp_release_client(rtsp_client_t *client)
     client->server_rtp_port = 0;
     client->rtp_seq = 0;
     client->rtp_timestamp = 0;
+    client->rtp_frame_index = 0;
+    client->rtp_ts_last_tick = 0;
+    client->rtp_ts_started = AICAM_FALSE;
 }
 
 static void rtsp_disconnect_client(rtsp_client_t *client)
@@ -664,32 +698,63 @@ static rtsp_client_t* rtsp_find_client_by_session(const char *session_id)
 
 aicam_result_t rtsp_service_allocate_rtp(rtsp_client_t *client)
 {
+    static uint16_t s_next_rtp_port = 50000;
+
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
         LOG_SVC_ERROR("RTSP: Failed to create RTP socket (errno=%d)", errno);
         return AICAM_ERROR;
     }
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = 0;
+    /* Bind to the same local IP the client connected to on TCP so multi-homed
+     * setups (Wi-Fi STA + SoftAP + USB RNDIS) always emit UDP packets with a
+     * source address matching the SETUP Transport header's source=. */
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = INADDR_ANY;
 
-    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        LOG_SVC_ERROR("RTSP: Failed to bind RTP socket (errno=%d)", errno);
-        close(sock);
-        return AICAM_ERROR;
+    if (client->tcp_socket >= 0) {
+        struct sockaddr_in tcp_local;
+        socklen_t tcp_len = sizeof(tcp_local);
+        if (getsockname(client->tcp_socket, (struct sockaddr *)&tcp_local, &tcp_len) == 0) {
+            bind_addr.sin_addr = tcp_local.sin_addr;
+        }
     }
 
-    socklen_t addr_len = sizeof(addr);
-    getsockname(sock, (struct sockaddr *)&addr, &addr_len);
+    /* RFC 3550 §11: RTP port should be even (RTCP = RTP + 1). Try even ports
+     * in 50000..59998 first; fall back to ephemeral port 0 if all busy. */
+    aicam_bool_t bound = AICAM_FALSE;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint16_t port = s_next_rtp_port;
+        s_next_rtp_port += 2;
+        if (s_next_rtp_port >= 60000 || s_next_rtp_port < 50000) {
+            s_next_rtp_port = 50000;
+        }
+        bind_addr.sin_port = htons(port);
+        if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0) {
+            bound = AICAM_TRUE;
+            break;
+        }
+    }
+
+    if (!bound) {
+        bind_addr.sin_port = 0;
+        if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            LOG_SVC_ERROR("RTSP: Failed to bind RTP socket (errno=%d)", errno);
+            close(sock);
+            return AICAM_ERROR;
+        }
+    }
+
+    socklen_t addr_len = sizeof(bind_addr);
+    getsockname(sock, (struct sockaddr *)&bind_addr, &addr_len);
 
     client->rtp_socket = sock;
-    client->server_rtp_port = ntohs(addr.sin_port);
+    client->server_rtp_port = ntohs(bind_addr.sin_port);
 
-    LOG_SVC_INFO("RTSP: RTP socket allocated: sock=%d server_port=%u",
-                 sock, client->server_rtp_port);
+    LOG_SVC_INFO("RTSP: RTP socket allocated: sock=%d local=%s:%u",
+                 sock, inet_ntoa(bind_addr.sin_addr), client->server_rtp_port);
     return AICAM_OK;
 }
 
@@ -698,6 +763,8 @@ aicam_result_t rtsp_service_client_start_play(rtsp_client_t *client)
     osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
     client->playing = AICAM_TRUE;
     client->waiting_for_keyframe = AICAM_TRUE;
+    client->rtp_ts_started = AICAM_FALSE;
+    client->rtp_ts_last_tick = 0;
     osMutexRelease(g_rtsp_ctx.mutex);
     LOG_SVC_INFO("RTSP: Client started playing session=%s (waiting for keyframe)",
                  client->session_id);
@@ -756,6 +823,11 @@ void rtsp_service_get_client_local_ip(rtsp_client_t *client, char *ip_buf, uint3
     } else {
         rtsp_service_get_device_ip(ip_buf, buf_size);
     }
+}
+
+uint16_t rtsp_service_get_listen_port(void)
+{
+    return g_rtsp_ctx.listen_port ? g_rtsp_ctx.listen_port : RTSP_DEFAULT_PORT;
 }
 
 void rtsp_service_get_cached_sps_pps(rtsp_sps_pps_t *sps_pps)
@@ -868,20 +940,51 @@ static void rtsp_send_task(void *argument)
                 continue;
             }
 
-            /* RTP timestamp from a per-client frame counter (90kHz / 30fps):
-             * the source timestamp lacks sub-second resolution. */
-            #define RTP_TS_PER_FRAME    3000
-            uint32_t rtp_ts = client->rtp_frame_index * RTP_TS_PER_FRAME;
+            /* Real-time 90 kHz RTP timestamp from encoder-time kernel ticks.
+             * Stays accurate across 1080p/720p/sub-stream FPS changes, dynamic
+             * exposure drops, and queue-overflow resyncs without wrap glitches. */
+            uint32_t tick_freq = osKernelGetTickFreq();
+            if (tick_freq == 0U) {
+                tick_freq = 1000U;
+            }
+            uint32_t rtp_ts;
+            if (!client->rtp_ts_started) {
+                client->rtp_ts_last_tick = entry.capture_tick;
+                client->rtp_ts_started = AICAM_TRUE;
+                rtp_ts = 0U;
+            } else {
+                uint32_t delta_ticks = entry.capture_tick - client->rtp_ts_last_tick;
+                client->rtp_ts_last_tick = entry.capture_tick;
+                uint32_t delta_ts = (uint32_t)(((uint64_t)delta_ticks * RTP_CLOCK_RATE) / tick_freq);
+                if (delta_ts == 0U) {
+                    delta_ts = 90U; /* +1 ms minimum advance */
+                }
+                rtp_ts = client->rtp_timestamp + delta_ts;
+            }
             client->rtp_frame_index++;
 
             aicam_result_t ret = AICAM_OK;
-            if (entry.is_keyframe && g_rtsp_ctx.sps_pps_valid) {
+            if (entry.is_keyframe) {
                 client->waiting_for_keyframe = AICAM_FALSE;
-                ret = rtsp_rtp_send_single_nal(client,
-                        g_rtsp_ctx.sps_data, g_rtsp_ctx.sps_size, rtp_ts, 0);
-                if (ret == AICAM_OK) {
+                /* Prepend cached SPS/PPS only if the keyframe Annex-B payload
+                 * does not already start with an SPS NAL (avoids sending
+                 * duplicate SPS/PPS packets on every IDR). */
+                aicam_bool_t has_inline_sps = AICAM_FALSE;
+                if (entry.size >= 5 && entry.data[0] == 0 && entry.data[1] == 0) {
+                    if (entry.data[2] == 1 && (entry.data[3] & 0x1F) == 7) {
+                        has_inline_sps = AICAM_TRUE;
+                    } else if (entry.data[2] == 0 && entry.data[3] == 1 &&
+                               (entry.data[4] & 0x1F) == 7) {
+                        has_inline_sps = AICAM_TRUE;
+                    }
+                }
+                if (!has_inline_sps && g_rtsp_ctx.sps_pps_valid) {
                     ret = rtsp_rtp_send_single_nal(client,
-                            g_rtsp_ctx.pps_data, g_rtsp_ctx.pps_size, rtp_ts, 0);
+                            g_rtsp_ctx.sps_data, g_rtsp_ctx.sps_size, rtp_ts, 0);
+                    if (ret == AICAM_OK) {
+                        ret = rtsp_rtp_send_single_nal(client,
+                                g_rtsp_ctx.pps_data, g_rtsp_ctx.pps_size, rtp_ts, 0);
+                    }
                 }
             }
             if (ret == AICAM_OK) {

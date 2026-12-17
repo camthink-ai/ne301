@@ -44,7 +44,9 @@ typedef struct rtsp_client {
     uint32_t ssrc;                      /* RTP SSRC */
     uint32_t rtp_seq;                   /* RTP sequence number */
     uint32_t rtp_timestamp;             /* RTP timestamp */
-    uint32_t rtp_frame_index;           /* Frame counter for timestamp generation */
+    uint32_t rtp_frame_index;           /* Frame counter */
+    uint32_t rtp_ts_last_tick;          /* Last sent frame's encoder tick */
+    aicam_bool_t rtp_ts_started;        /* Whether rtp_ts_last_tick is initialized */
     aicam_bool_t in_use;               /* Slot in use */
     aicam_bool_t authenticated;        /* Passed DESCRIBE auth challenge */
     uint8_t send_errors;               /* Consecutive async-send failures (stalled client) */
@@ -87,6 +89,7 @@ void rtsp_service_get_auth_config(rtsp_service_auth_config_t *cfg);
 void rtsp_service_set_client_nonce(rtsp_client_t *client, const char *nonce);
 void rtsp_service_get_device_ip(char *ip_buf, uint32_t buf_size);
 void rtsp_service_get_client_local_ip(rtsp_client_t *client, char *ip_buf, uint32_t buf_size);
+uint16_t rtsp_service_get_listen_port(void);
 void rtsp_service_get_cached_sps_pps(rtsp_sps_pps_t *sps_pps);
 
 #ifdef __cplusplus
