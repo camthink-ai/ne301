@@ -63,9 +63,11 @@ extern "C" {
 
 /* ============================================================================
  * Dummy clock cycles — MX66UM1G45G (OctaBus DTR mode)
+ * Datasheet: RDSR OPI uses 4 dummy (Note4); array 8DTRD uses CR2 DC
+ * (default 20). We program CR2 DC=6 before DOPI to match array reads.
  * ============================================================================ */
-#define MX66_DUMMY_CLOCK_CYCLES_READ            6   /* DTR Read: 6 dummy cycles */
-#define MX66_DUMMY_CLOCK_CYCLES_READ_OCTAL      6   /* RDSR in OPI DTR: 6 dummy cycles */
+#define MX66_DUMMY_CLOCK_CYCLES_READ            6   /* DTR Read: matches CR2 DC=6 */
+#define MX66_DUMMY_CLOCK_CYCLES_READ_OCTAL      4   /* RDSR in OPI DTR: 4 dummy */
 
 /* Auto-polling values */
 #define WRITE_ENABLE_MATCH_VALUE    0x02
@@ -86,11 +88,16 @@ extern "C" {
 /* ============================================================================
  * Configuration Register values — MX66UM1G45G
  * ============================================================================ */
-#define MX66_CFG_ADDR_IO_MODE       0x00000000  /* Configuration Register 2 */
+#define MX66_CFG_ADDR_IO_MODE       0x00000000  /* CR2 DOPI/SOPI */
 #define MX66_CFG_VAL_OCTAL_DTR      0x02        /* Enable Octal DTR mode */
+#define MX66_CFG_ADDR_DUMMY_CYCLE   0x00000300  /* CR2 dummy-cycle select */
+#define MX66_CFG_VAL_DC_6_CYCLES    0x07        /* DC[2:0]=111 → 6 dummy */
 
-/* Memory delay */
-#define MEMORY_REG_WRITE_DELAY      40
+/* Memory delay (ms). Volatile CR2/WVCR settle is ns-scale (MX tW2V=40ns);
+ * 1 ms covers that and soft-reset tREADY2/tRST (40 us) with margin. */
+#define MEMORY_CFG_WRITE_DELAY_MS   1U
+#define MEMORY_SWRESET_DELAY_MS     1U
+#define MEMORY_REG_WRITE_DELAY      MEMORY_CFG_WRITE_DELAY_MS  /* legacy alias */
 #define MEMORY_PAGE_PROG_DELAY      2
 
 /* ============================================================================
