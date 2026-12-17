@@ -1397,15 +1397,12 @@ int usb_cherry_device_apply_ip_config(void)
 {
     /* Address change = re-register the netif + new DHCP values: bounce the
      * whole device (host re-enumerates and the PC re-leases). No-op when
-     * not running; the boot task picks the config up on the next start. */
+     * not running; the boot task picks the config up on the next start.
+     *
+     * Always bounce when running — custom-mode IP edits must take effect
+     * here. Callers that only care about follow-AP (e.g. AP address change)
+     * must gate on usb_config.follow_ap themselves. */
     if (!g_dev_inited) {
-        return 0;
-    }
-    /* Custom-mode addresses come straight from usb_config — an AP address
-     * edit does not change them; skip the pointless re-enumeration. The
-     * follow-AP plan mirrors the hotspot address, so that mode bounces. */
-    usb_config_t cfg;
-    if (json_config_get_usb_config(&cfg) == AICAM_OK && cfg.follow_ap != AICAM_TRUE) {
         return 0;
     }
     int keep_rndis = g_rndis_active ? 1 : 0;

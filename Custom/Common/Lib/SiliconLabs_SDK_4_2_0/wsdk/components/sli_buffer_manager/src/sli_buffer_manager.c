@@ -758,6 +758,15 @@ sl_status_t sli_buffer_manager_init(const sli_buffer_manager_configuration_t *co
     return SL_STATUS_INVALID_PARAMETER;
   }
 
+  /* ponytail: re-init guard. A teardown that aborted midway (driver deinit
+   * bails before reaching buffer_manager_deinit) can leave pools/event flags
+   * alive while the driver's bookkeeping says "not initialized" — the recovery
+   * loop then calls init again and create_and_assign_mempool would layer a
+   * second set of pools/event flags on top of the stale handles (leak + mixed
+   * generations). Force the old generation away first; on a clean boot this
+   * is a no-op. */
+  (void)sli_buffer_manager_deinit();
+
   // Validate dedicated pool configurations here itself to avoid allocation and free due to misconfiguration.
   for (uint8_t index = 0; index < SLI_BUFFER_MANAGER_MAX_POOL; index++) {
     if (configuration->pool_info[index] != NULL && configuration->pool_info[index]->block_count != 0
@@ -805,7 +814,15 @@ sl_status_t sli_buffer_manager_deinit(void)
   bool are_deallocated = sli_buffer_manager_are_all_pools_deallocated();
 
   if (!are_deallocated) {
-    return SL_STATUS_BUSY;
+    // ponytail: outstanding buffers at teardown mean the chip/driver is
+    // already in a malfunction state (0x7/0x19 recovery churn). Returning BUSY
+    // here used to abort sl_si91x_driver_deinit() before the power cycle
+    // and the device_initialized reset, leaving a zombie driver that could
+    // never re-initialize (Get MAC 0x21 on every retry). The straggler
+    // buffers are unreachable at this point (bus interrupt off, engines
+    // deinited) — force-free the event flags and pool memory so teardown
+    // completes.
+    SL_DEBUG_LOG_V2(ERROR, "[buffer_manager] pools still allocated at deinit, force-freeing\r\n");
   }
 
   // Clean up event flags for dedicated pools

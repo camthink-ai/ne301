@@ -143,6 +143,12 @@ static sl_status_t sli_wifi_driver_wait_response_on_thread(
       // Timeout or resource error
       return SL_STATUS_TIMEOUT;
     }
+    if ((events & (uint32_t)osFlagsError) != 0u) {
+      // ponytail: a non-timeout flags error (dead object returns
+      // osFlagsErrorParameter instantly) must not reach the mask check
+      // below — 0xFFFFFFFC satisfies any single-bit mask.
+      return SL_STATUS_FAIL;
+    }
     if ((packet_type_info->sync_response_event & events) != packet_type_info->sync_response_event) {
       return SL_STATUS_FAIL;
     }
@@ -220,6 +226,13 @@ static sl_status_t sli_wifi_driver_wait_response_on_event(
     if ((events == (uint32_t)osErrorTimeout) || (events == (uint32_t)osErrorResource)) {
       return SL_STATUS_TIMEOUT;
     }
+    if ((events & (uint32_t)osFlagsError) != 0u) {
+      // ponytail: dead/NULL flags object returns osFlagsErrorParameter
+      // instantly on EVERY call. Fail fast so the caller sees the object is gone
+      // instead of burning the whole timeout in a polling loop.
+      SL_DEBUG_LOG_V2(ERROR, "[sl_utility] sync response wait: osEventFlagsWait failed 0x%lX\r\n", events);
+      return SL_STATUS_FAIL;
+    }
 
     SL_DEBUG_LOG_V2(DEBUG,
                     "[sl_utility] Got Events: 0x%lX for queue 0x%X\r\n",
@@ -233,7 +246,9 @@ static sl_status_t sli_wifi_driver_wait_response_on_event(
     }
     if (status == SL_STATUS_NOT_FOUND) {
       // Add a small delay to avoid busy waiting
-      osDelay(SLI_SYSTEM_MS_TO_TICKS(2));
+      // ponytail: 2ms was 500 wake/s at this priority during response
+      // starvation — floor at 5ms.
+      osDelay(SLI_SYSTEM_MS_TO_TICKS(5));
     }
 
     sli_wifi_driver_update_elapsed_wait_ticks(wait_period_ms, start_time_ticks, &elapsed_time_ticks);

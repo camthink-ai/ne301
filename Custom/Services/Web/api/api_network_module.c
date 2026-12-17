@@ -1001,10 +1001,14 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     }
 
     /* Hotspot address changed: the USB follow-AP plan mirrors it — bounce
-     * the ud device so it re-resolves and the host re-leases. No-op when
-     * the USB device is off or in custom mode. */
+     * the ud device so it re-resolves and the host re-leases. Skip when
+     * USB is off or in custom mode (custom IP is independent of AP). */
     if (strcmp(interface_str, "ap") == 0 && ap_addr_changed == AICAM_TRUE) {
-        (void)usb_cherry_device_apply_ip_config();
+        usb_config_t usb_cfg;
+        if (json_config_get_usb_config(&usb_cfg) == AICAM_OK &&
+            usb_cfg.follow_ap == AICAM_TRUE) {
+            (void)usb_cherry_device_apply_ip_config();
+        }
     }
 
 
