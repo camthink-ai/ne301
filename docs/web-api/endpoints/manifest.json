@@ -664,7 +664,7 @@
     },
     "network": {
       "source": "Custom/Services/Web/api/api_network_module.c",
-      "source_sha256": "332a6442fa6dad5a",
+      "source_sha256": "f31229d94bbf5a24",
       "routes": [
         {
           "method": "GET",
@@ -1156,7 +1156,7 @@
     },
     "work_mode": {
       "source": "Custom/Services/Web/api/api_work_mode_module.c",
-      "source_sha256": "2eabe09993b8769b",
+      "source_sha256": "e3287c898b1076b1",
       "routes": [
         {
           "method": "GET",
