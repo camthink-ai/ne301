@@ -30,6 +30,7 @@
 #include "api_file_module.h"
 #include "web_recovery.h"
 #include "netif_manager.h"
+#include "sl_net_netif.h"
 
 #define WEB_SERVER_STACK_SIZE (1024 * 32)
 #define WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE (1024 * 8)
@@ -1131,16 +1132,53 @@ static const char *asset_cache_control(const char *path)
                ? "no-cache" : "max-age=86400, public";
 }
 
+/* SPA client routes have no file extension (`/login`, `/settings/...`).
+ * Paths whose final segment has an extension are real static URLs — missing
+ * ones must 404, never return index.html (browsers reject module scripts
+ * served as text/html). */
+static aicam_bool_t static_path_should_spa_fallback(const char *path)
+{
+    const char *p;
+    const char *slash;
+    const char *base;
+    const char *dot;
+
+    if (path == NULL || path[0] == '\0' || strcmp(path, "/") == 0) {
+        return AICAM_TRUE;
+    }
+    p = (path[0] == '/') ? path + 1 : path;
+    slash = strrchr(p, '/');
+    base = slash ? slash + 1 : p;
+    dot = strrchr(base, '.');
+    if (dot != NULL && dot != base && dot[1] != '\0') {
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+}
+
 static aicam_result_t web_server_handle_static_request(http_handler_context_t* ctx)
 {
     char decoded_uri[256];
     const web_asset_t* asset = NULL;
     const char* path_to_find;
 
-    // Recovery mode: the normal web assets are missing, so serve the built-in
-    // recovery page for any path. The page uploads a web firmware package to
-    // the OTA endpoint to restore the full UI.
+    // URL Decode the request URI
+    mg_url_decode(ctx->msg->uri.buf, ctx->msg->uri.len, decoded_uri, sizeof(decoded_uri), 0);
+
+    // Recovery mode: serve the built-in recovery page for navigations only.
+    // Never return HTML for `.js`/`.css`/… — a cached SPA shell would then
+    // fail module load with a MIME-type error and show a blank page.
     if (web_recovery_is_active()) {
+        if (!static_path_should_spa_fallback(decoded_uri)) {
+            mg_http_reply(ctx->conn, 404,
+                          "Content-Type: text/plain\r\n"
+                          "Cache-Control: no-store\r\n"
+                          "Connection: close\r\n"
+                          "Access-Control-Allow-Origin: *\r\n",
+                          "Not Found\n");
+            ctx->conn->is_draining = 1;
+            return AICAM_OK;
+        }
         const char* html = web_recovery_get_html();
         size_t html_size = web_recovery_get_html_size();
         mg_printf(ctx->conn,
@@ -1157,9 +1195,6 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
         return AICAM_OK;
     }
 
-    // URL Decode the request URI
-    mg_url_decode(ctx->msg->uri.buf, ctx->msg->uri.len, decoded_uri, sizeof(decoded_uri), 0);
-
     // If the root is requested, serve "index.html"
     if (strcmp(decoded_uri, "/") == 0) {
         path_to_find = "index.html";
@@ -1170,6 +1205,9 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
     LOG_SVC_INFO("[STATIC] Serving static file: %s\r\n", path_to_find);
 
     asset = web_asset_find(path_to_find);
+    if (asset == NULL && static_path_should_spa_fallback(path_to_find)) {
+        asset = web_asset_find("index.html");
+    }
 
     if (asset != NULL) {
         /* ETag = content CRC32, computed once per asset. Chrome re-fetches
@@ -1459,6 +1497,11 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
 
     if(g_web_server.ap_sleep_timeout == 0) {
         // no sleep timeout, keep AP running
+        return AICAM_OK;
+    }
+    if (sl_net_wifi_is_recovering()) {
+        // Let sl_net_thread finish Wi-Fi firmware recovery instead of colliding
+        // with SL_STATUS_BUSY (4) every second.
         return AICAM_OK;
     }
     else if (time_since_last_request >= g_web_server.ap_sleep_timeout) {
