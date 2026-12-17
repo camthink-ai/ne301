@@ -778,15 +778,26 @@ static int nn_instance_inference_frame_impl(nn_handle_t handle,
                                    ? DMA2D_INPUT_ARGB8888
                                    : DMA2D_INPUT_RGB565;
             static uint8_t *s_bridge_buf = NULL;
-            if (s_bridge_buf == NULL) {
-                s_bridge_buf = hal_mem_alloc_fast(model_sz);
+            static uint32_t s_bridge_buf_size = 0;
+            static uint8_t bridge_fail_logged = 0;
+            if (s_bridge_buf == NULL || s_bridge_buf_size < model_sz) {
+                if (s_bridge_buf != NULL) {
+                    hal_mem_free(s_bridge_buf);
+                    s_bridge_buf = NULL;
+                    s_bridge_buf_size = 0;
+                }
+                /* Allocate from PSRAM (MEM_LARGE): internal fast pool is only
+                 * 512 KB, which cannot fit 480x480x3 (675 KB). */
+                s_bridge_buf = hal_mem_alloc_large(model_sz);
+                if (s_bridge_buf != NULL) {
+                    s_bridge_buf_size = model_sz;
+                }
             }
             if (s_bridge_buf == NULL ||
                 image_bridge_to_rgb888(input_data,
                                        nn->model.input_width,
                                        nn->model.input_height,
                                        src_fmt, s_bridge_buf, 1) != AICAM_OK) {
-                static uint8_t bridge_fail_logged = 0;
                 if (!bridge_fail_logged) {
                     bridge_fail_logged = 1;
                     LOG_DRV_ERROR("nn: camera->RGB888 bridge failed - inference skipped");
@@ -794,6 +805,7 @@ static int nn_instance_inference_frame_impl(nn_handle_t handle,
                 osMutexRelease(nn->mtx_id);
                 return -1;
             }
+            bridge_fail_logged = 0;
             input_data = s_bridge_buf;
             input_size = model_sz;
         } else {

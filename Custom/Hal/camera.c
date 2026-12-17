@@ -724,30 +724,33 @@ static int DCMIPP_IpPlugInit(DCMIPP_HandleTypeDef *hdcmipp)
     DCMIPP_IPPlugConfTypeDef ipplug_conf = { 0 };
     int ret;
 
-    /* STOCK configuration - do not retune without hardware documentation:
-     * an experiment giving CLIENT5 (PIPE1) a line-sized FIFO region and
-     * near-equal WLRU weights produced full-screen horizontal stripes on the
-     * PIPE2 preview; the DPREG word size / arbitration semantics evidently
-     * differ from the assumption used. */
+    /* STM32N6 RM0486 / AN6211 IP-Plug mapping (5 KB = 640 x 8-byte words):
+     *   CLIENT2 = PIPE1 (main RGB/Y pipe)
+     *   CLIENT5 = PIPE2 (ancillary/aux RGB pipe)
+     * Previously CLIENT5 only received 80 words (640 B) and WLRURatio=0 (1:16
+     * vs CLIENT2), which fit a 256px RGB565 line (512 B) but overflowed on a
+     * 480px RGB565 line (960 B) around x=338 under concurrent 4MP PIPE1 load.
+     * Give CLIENT5 192 words (1536 B, covers 480px RGB565/RGB888, 128B-aligned)
+     * and 3:1 arbitration (12:4) while keeping 448 words (3584 B) for PIPE1. */
     ipplug_conf.MemoryPageSize = DCMIPP_MEMORY_PAGE_SIZE_256BYTES;
 
-    ipplug_conf.Client = DCMIPP_CLIENT2; /* aux pipe */
+    ipplug_conf.Client = DCMIPP_CLIENT2; /* PIPE1 (main RGB/Y pipe) */
     ipplug_conf.Traffic = DCMIPP_TRAFFIC_BURST_SIZE_128BYTES;
     ipplug_conf.MaxOutstandingTransactions = DCMIPP_OUTSTANDING_TRANSACTION_NONE;
     ipplug_conf.DPREGStart = 0;
-    ipplug_conf.DPREGEnd = 559; /* (4480 bytes / one line) */
-    ipplug_conf.WLRURatio = 15; /* 16 parts of BW */
+    ipplug_conf.DPREGEnd = 447; /* 448 words = 3584 bytes (28 x 128B) */
+    ipplug_conf.WLRURatio = 11; /* 12 parts of BW */
     ret = HAL_DCMIPP_SetIPPlugConfig(hdcmipp, &ipplug_conf);
     if(ret != HAL_OK){
         return CMW_ERROR_WRONG_PARAM;
     }
 
-    ipplug_conf.Client = DCMIPP_CLIENT5; /* main rgb pipe */
+    ipplug_conf.Client = DCMIPP_CLIENT5; /* PIPE2 (ancillary/aux RGB pipe) */
     ipplug_conf.Traffic = DCMIPP_TRAFFIC_BURST_SIZE_128BYTES;
-    ipplug_conf.MaxOutstandingTransactions = DCMIPP_OUTSTANDING_TRANSACTION_3;
-    ipplug_conf.DPREGStart = 560;
-    ipplug_conf.DPREGEnd = 639;
-    ipplug_conf.WLRURatio = 0; /* 1 parts of BW */
+    ipplug_conf.MaxOutstandingTransactions = DCMIPP_OUTSTANDING_TRANSACTION_NONE;
+    ipplug_conf.DPREGStart = 448;
+    ipplug_conf.DPREGEnd = 639; /* 192 words = 1536 bytes (12 x 128B) */
+    ipplug_conf.WLRURatio = 3;  /* 4 parts of BW */
     ret = HAL_DCMIPP_SetIPPlugConfig(hdcmipp, &ipplug_conf);
     if(ret != HAL_OK){
         return CMW_ERROR_WRONG_PARAM;

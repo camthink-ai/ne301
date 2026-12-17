@@ -38,6 +38,23 @@
 
 static aicam_result_t apply_stream_params_locked(const video_stream_param_t *override);
 
+/* PIPE2 / AI-pipe geometry: loaded model_info wins over NVS. apply_stream_params
+ * used to re-read NVS after init_callback had already programmed the driver from
+ * the new model — a stale ai_pipe_width/height (e.g. 480x224) then overwrote
+ * pipe2 + encoder and left the preview / AI idle on the wrong size. */
+static void resolve_ai_pipe_geometry(uint32_t *width, uint32_t *height)
+{
+    nn_model_info_t mi;
+    if (nn_get_model_info(&mi) == 0 &&
+        mi.input_width != 0 && mi.input_height != 0) {
+        if (width) *width = mi.input_width;
+        if (height) *height = mi.input_height;
+        (void)json_config_sync_ai_pipe_nvs_from_input_size(mi.input_width, mi.input_height);
+        return;
+    }
+    json_config_get_ai_pipe_size(width, height);
+}
+
 /* ==================== AI Service Context ==================== */
 
 /**
@@ -1435,30 +1452,33 @@ aicam_result_t ai_reload_model(void)
         return result;
     }
 
-    //start camera device
-    result = device_service_camera_start();
+    /* Model load already synced NVS ai_pipe_width/height to the new input
+     * size. Re-apply stream params so PIPE2 / camera / encoder nodes pick up
+     * that geometry. Without this, a resolution change across models left
+     * the preview overlay stuck on the previous size until the user
+     * re-saved 子码流 (AI input) stream params. apply_stream_params also
+     * restarts the pipeline when Hub subscribers are present (same rule as
+     * ai_reload_model_restart_pipeline). */
+    result = ai_service_apply_stream_params(NULL);
     if (result != AICAM_OK) {
-        LOG_SVC_ERROR("Failed to start camera device: %d", result);
+        LOG_SVC_ERROR("Failed to apply stream params after model reload: %d", result);
+        if (device_service_camera_start() == AICAM_OK) {
+            ai_reload_model_restart_pipeline();
+        }
         return result;
     }
 
-    //Restart pipelines when a preview subscriber is already attached (e.g. a
-    //direct /model/reload call with preview active) so frame production
-    //resumes and the still-connected subscriber receives the encoder's fresh
-    //IDR + SPS/PPS immediately. When preview was stopped first (the web
-    //feature-debug upload flow leaves no subscribers here), leave the pipeline
-    //stopped: the subsequent /preview/start re-subscribes and the Hub
-    //auto-starts the pipeline, which captures the encoder's first IDR instead
-    //of dropping it (an unconditional start here would discard that IDR while
-    //there are zero subscribers, delaying preview recovery by one GOP).
-    ai_reload_model_restart_pipeline();
-
-    //deint draw service
-    // result = ai_draw_service_deinit();
-    // if (result != AICAM_OK) {
-    //     LOG_SVC_ERROR("Failed to reset draw service: %d", result);
-    //     return result;
-    // }
+    /* apply_stream_params leaves the camera stopped when there are no
+     * subscribers (feature-debug upload flow). Keep the prior always-start
+     * camera behavior so non-preview consumers still see a live sensor;
+     * leave the pipeline stopped so /preview/start can latch the first IDR. */
+    if (!video_hub_is_initialized() || !video_hub_has_subscribers()) {
+        result = device_service_camera_start();
+        if (result != AICAM_OK) {
+            LOG_SVC_ERROR("Failed to start camera device: %d", result);
+            return result;
+        }
+    }
 
     return AICAM_OK;
 }
@@ -1532,7 +1552,7 @@ static aicam_result_t apply_stream_params_locked(const video_stream_param_t *ove
     uint32_t w, h, fmt, bpp, pipe_id;
     switch ((stream_resolution_t)vs.resolution) {
     case STREAM_RES_PIPE2: {
-        json_config_get_ai_pipe_size(&w, &h);
+        resolve_ai_pipe_geometry(&w, &h);
         /* FINAL PIPE2 configuration (validated 2026-11-19): RGB565. Of all
          * pipe2 packer formats it is the only one whose write path survives
          * every tested concurrent load - full-rate 4MP PIPE1 writes (245
@@ -1635,7 +1655,7 @@ static aicam_result_t apply_stream_params_locked(const video_stream_param_t *ove
             pipe_params_t p2m;
             memset(&p2m, 0, sizeof(p2m));
             uint32_t mw = 0, mh = 0;
-            json_config_get_ai_pipe_size(&mw, &mh);
+            resolve_ai_pipe_geometry(&mw, &mh);
             p2m.width = mw;
             p2m.height = mh;
             p2m.format = DCMIPP_PIXEL_PACKER_FORMAT_RGB888_YUV444_1;
@@ -1722,13 +1742,16 @@ static aicam_result_t apply_stream_params_locked(const video_stream_param_t *ove
         ai_get_ai_config(&acfg);
         video_ai_config_t ai_ncfg;
         if (video_ai_node_get_config(g_ai_service.ai_node, &ai_ncfg) == AICAM_OK) {
-            if (acfg.width != 0) {
+            /* Use the geometry just resolved above (model_info-backed for
+             * PIPE2) — do not re-read NVS via acfg.width, which can still be
+             * stale across a hot model swap. */
+            if (pipe_id == 2) {
+                ai_ncfg.width = w;
+                ai_ncfg.height = h;
+            } else if (acfg.width != 0) {
                 ai_ncfg.width = acfg.width;
                 ai_ncfg.height = acfg.height;
             } else {
-                /* Model-input mode: derive from the LOADED model - a hot
-                 * model swap may have changed the input size since this
-                 * node was created. */
                 nn_model_info_t mi;
                 if (nn_get_model_info(&mi) == 0 && mi.input_width != 0) {
                     ai_ncfg.width = mi.input_width;

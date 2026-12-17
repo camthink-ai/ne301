@@ -496,6 +496,16 @@ static i32 VirtualBuffer(h264VirtualBuffer_s *vb, i32 timeInc, true_e hrd)
     if (vb->realBitCnt < -0x1FFFFFFF)
         vb->realBitCnt = -0x1FFFFFFF;
 
+    /* In non-HRD VBR mode, cap negative realBitCnt wind-up (unspent bit
+       credit) to at most 2 seconds of target bitrate so low-res or static
+       scenes cannot accumulate hundreds of megabits of phantom surplus. */
+    if (!hrd && vb->bitRate > 0) {
+        i32 maxSurplus = (vb->bitRate > (0x1FFFFFFF / 2))
+                         ? 0x1FFFFFFF : (vb->bitRate * 2);
+        if (vb->realBitCnt < -maxSurplus)
+            vb->realBitCnt = -maxSurplus;
+    }
+
     target = vb->virtualBitCnt - vb->realBitCnt;
 
     /* Saturate target, prevents rc going totally out of control.
@@ -703,7 +713,8 @@ void H264BeforePicRc(h264RateControl_s * rc, u32 timeInc, u32 sliceType)
         rc->intraInterval > 1) {
         /* GOP bits that are used by intra frame. Amount of bits
          * "stolen" by intra from each inter frame in the GOP. */
-        intraBits = vb->bitPerPic*rc->intraInterval*get_avg_bits(&rc->gop, 10)/100;
+        intraBits = (i32)(((i64)vb->bitPerPic * rc->intraInterval *
+                           get_avg_bits(&rc->gop, 10)) / 100);
         intraBits -= vb->bitPerPic;
         intraBits /= (rc->intraInterval-1);
         intraBits = MAX(0, intraBits);
@@ -1126,8 +1137,9 @@ i32 gop_avg_qp(h264RateControl_s *rc)
 ------------------------------------------------------------------------------*/
 static i32 new_pic_quant(linReg_s *p, i32 bits, true_e useQpDeltaLimit)
 {
-    i32 tmp = 0, qp_best = p->qp_prev, qp = p->qp_prev, diff;
-    __attribute__((unused)) i64 diff_prev = 0, qp_prev = 0, diff_best = 0x7FFFFFFFFFLL;
+    i32 tmp = 0, qp_best = p->qp_prev, qp = p->qp_prev;
+    i64 pred_bits, target_bits, diff_signed, diff;
+    __attribute__((unused)) i64 diff_prev = 0, qp_prev = 0, diff_best = I64_MAX;
 
     DBG(1, (DBGOUTPUT, "R/cx:%6d ",bits));
 
@@ -1136,18 +1148,25 @@ static i32 new_pic_quant(linReg_s *p, i32 bits, true_e useQpDeltaLimit)
 		p->qp_prev = qp;
     	return qp;
     }
+
+    /* Use 64-bit arithmetic for R-Q target comparison: at low resolutions
+       (small mbPerPic) normBits can exceed 2^23, where 32-bit
+       (bits << QP_FRACTIONAL_BITS) would wrap negative and drive QP to 51. */
+    target_bits = (i64)bits * (1LL << QP_FRACTIONAL_BITS);
+
     /* Find the qp that has the best match on fitted curve */
   do {
-      tmp  = DIV(p->a1, q_step[((qp*10)>>QP_FRACTIONAL_BITS)]);
       {
           i64 q_step_val = (i64)q_step[((qp*10)>>QP_FRACTIONAL_BITS)];
           i64 q_step_squared = q_step_val * q_step_val;
-          tmp += DIV(p->a2, q_step_squared);
+          pred_bits  = DIV(p->a1, q_step_val);
+          pred_bits += DIV(p->a2, q_step_squared);
       }
-      diff = ABS(tmp - (bits << QP_FRACTIONAL_BITS));
+      diff_signed = pred_bits - target_bits;
+      diff = ABS(diff_signed);
 
       if (diff < diff_best) {
-          if (diff_best == 0x7FFFFFFFFFLL) {
+          if (diff_best == I64_MAX) {
               diff_prev = diff;
               qp_prev   = qp;
           } else {
@@ -1156,7 +1175,7 @@ static i32 new_pic_quant(linReg_s *p, i32 bits, true_e useQpDeltaLimit)
           }
           diff_best = diff;
           qp_best   = qp;
-          if ((tmp - (bits << QP_FRACTIONAL_BITS)) <= 0) {
+          if (diff_signed <= 0) {
               if (qp < QP_FIXPOINT_0_POINT_1) {
                   break;
               }

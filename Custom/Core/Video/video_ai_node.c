@@ -736,8 +736,17 @@ static aicam_result_t video_ai_process_frame(video_ai_node_data_t *data,
     uint32_t nn_input_size = camera_buffer_with_frame_id.size;
     if (use_bridge) {
         static uint8_t *bridge_buf = NULL;   /* packed RGB888, model-sized */
-        if (bridge_buf == NULL) {
+        static uint32_t bridge_buf_size = 0;
+        if (bridge_buf == NULL || bridge_buf_size < model_bytes) {
+            if (bridge_buf != NULL) {
+                buffer_free(bridge_buf);
+                bridge_buf = NULL;
+                bridge_buf_size = 0;
+            }
             bridge_buf = buffer_calloc(1, model_bytes);
+            if (bridge_buf != NULL) {
+                bridge_buf_size = model_bytes;
+            }
         }
         aicam_bool_t bridged = AICAM_FALSE;
         if (bridge_buf != NULL &&
@@ -946,26 +955,25 @@ static aicam_result_t video_ai_node_init_callback(video_node_t *node) {
         return AICAM_ERROR;
     }
     pipe_params_t pipe_param = {0};
-    /* EXPERIMENT H: honor the service-config geometry when it is set (the
-     * stream mode dictates pipe2 size - e.g. the aligned-row 512x512 test);
-     * only fall back to the model dims when the config left it open. The old
-     * unconditional model-dims override stomped the configured geometry. */
-    /* Geometry authority: in model-input mode (bpp==3, the non-pipe2-stream
-     * formats) the freshly loaded model_info wins - after a HOT model swap
-     * ai_pipeline_start reuses this node and config still carries the
-     * previous model's size, which used to be re-applied to PIPE2 here
-     * while the NPU already expects the new geometry ("nn: input size !=
-     * model - inference disabled"). In pipe2-stream mode (bpp==2) the
-     * service-config geometry (ai_pipe_size, synced from the model on
-     * load) keeps precedence - EXPERIMENT H. */
-    if (data->config.bpp == 3) {
-        pipe_param.width = data->model_info.input_width;
-        pipe_param.height = data->model_info.input_height;
+    /* Geometry authority after (re)load: the freshly loaded model_info is
+     * the source of truth for pipe2 size in BOTH modes. data->config still
+     * holds the previous model's size across a hot swap (pipe2-stream bpp==2
+     * used to re-apply that stale config here - log evidence: NVS/model
+     * already 480x480 while "Set pipe2 param: 256x256"). Prefer model_info;
+     * fall back to NVS ai_pipe_size (synced on load), then config. */
+    if (data->model_info.input_width != 0 && data->model_info.input_height != 0) {
+        pipe_param.width = (int)data->model_info.input_width;
+        pipe_param.height = (int)data->model_info.input_height;
     } else {
-        pipe_param.width = (data->config.width != 0) ? data->config.width
-                                                     : data->model_info.input_width;
-        pipe_param.height = (data->config.height != 0) ? data->config.height
-                                                       : data->model_info.input_height;
+        uint32_t aw = 0, ah = 0;
+        json_config_get_ai_pipe_size(&aw, &ah);
+        if (aw != 0 && ah != 0) {
+            pipe_param.width = (int)aw;
+            pipe_param.height = (int)ah;
+        } else {
+            pipe_param.width = data->config.width;
+            pipe_param.height = data->config.height;
+        }
     }
     pipe_param.fps = data->config.fps;
     /* The service config IS the pipe2 format owner (it is the same source the
@@ -992,9 +1000,12 @@ static aicam_result_t video_ai_node_init_callback(video_node_t *node) {
                  pipe_param.width, pipe_param.height, pipe_param.fps, pipe_param.format, pipe_param.bpp);
     device_ioctl(camera_dev, CAM_CMD_SET_PIPE2_PARAM, (uint8_t*)&pipe_param, sizeof(pipe_params_t));
 
-
-    data->config.width = data->model_info.input_width;
-    data->config.height = data->model_info.input_height;
+    /* Keep AI-node config in lockstep with the geometry just programmed into
+     * the driver. Updating to model_info while SET_PIPE2 still used a stale
+     * size made the RGB565 bridge size-gate pass (config==model) against a
+     * smaller real pipe2 buffer - inference ran without a mismatch error. */
+    data->config.width = pipe_param.width;
+    data->config.height = pipe_param.height;
     LOG_CORE_INFO("AI model loaded: %dx%d", data->config.width, data->config.height);
 
     uint8_t pipe_ctrl = CAMERA_CTRL_PIPE1_BIT | CAMERA_CTRL_PIPE2_BIT;
