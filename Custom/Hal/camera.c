@@ -31,15 +31,11 @@ void camera_ae_get_last(uint32_t *exposure_us, uint32_t *gain_mdb)
 
 int camera_ae_set_last(uint32_t exposure_us, uint32_t gain_mdb)
 {
-    /* Clamp instead of reject: a rejected record made every following wake
-     * cold-start. Bounds = the driver range with the application gain cap:
-     * exposure 0..33266us, gain 0..20000mdB (20 dB - see OS04C10_GAIN_MAX,
-     * above it the PIR image is visibly noisy), NOT the app-layer
-     * anti-flicker capture window: the AE itself operates across the full
-     * driver range, and clamping restored seeds to the narrow app window
-     * forced every out-of-window seed to re-converge on every wake. */
+    /* AEC init writes the restart exposure directly, before the first AE pass.
+     * Keep the learned seed but honor a cap tightened since the last wake. */
+    const uint32_t cap_us = camera_exposure_cap_get();
     if (exposure_us < 100U) exposure_us = 100U;               /* garbage guard */
-    if (exposure_us > 40000U) exposure_us = 40000U;           /* > frame period */
+    if (exposure_us > cap_us) exposure_us = cap_us;
     if (gain_mdb < GAIN_MIN) gain_mdb = GAIN_MIN;
     if (gain_mdb > 20000U) gain_mdb = 20000U;                 /* application cap */
     s_ae_restart_state.sensorExposure = exposure_us;
@@ -1882,10 +1878,8 @@ static int camera_init(void *priv)
     /* Motion-blur suppression (image config exposure_cap_us, NVS "img_exp_cap"):
      * BEST-EFFORT early apply. camera_init runs in boot Step 3 while
      * json_config initializes in Step 4, so this read usually fails and the
-     * override stays at the default — the AUTHORITATIVE boot-time apply is
-     * in device service init (init_default_camera_config), after the config
-     * system is up and still before any streaming starts. Config changes
-     * apply immediately via the image config PUT. */
+     * override stays at the default. Quick snapshot reads the NVS key itself
+     * before AE restart. Device service reapplies it for normal streaming. */
     {
         image_config_t img_cfg;
         if (json_config_get_device_service_image_config(&img_cfg) == AICAM_OK) {

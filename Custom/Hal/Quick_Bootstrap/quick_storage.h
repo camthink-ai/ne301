@@ -47,7 +47,9 @@ typedef struct {
     uint32_t fast_capture_skip_frames;
     uint32_t fast_capture_resolution;
     uint32_t fast_capture_jpeg_quality;
+    uint32_t exposure_cap_us;        /**< 0 explicitly restores the sensor default. */
     uint8_t capture_storage_ai;
+    uint8_t has_exposure_cap;        /**< Missing key must not clear a live cap. */
 
     /** One of `QS_IMAGE_ISP_MODE_*` (aligned with app `image_config_t.isp_mode`). */
     uint32_t isp_mode;
