@@ -2595,7 +2595,7 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
                 cJSON_Delete(meta);
                 return AICAM_ERROR_UNAVAILABLE;
             }
-            if (mqtt_service_is_running()) {
+            if (mqtt_service_is_running() && !mqtt_service_is_connected()) {
                 (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, wait_ms);
             }
         }
@@ -3335,7 +3335,7 @@ static aicam_result_t wait_for_upload_channel(uint32_t timeout_ms)
         UPLOAD_LOG("wait_channel: all netifs failed, aborting\r\n");
         return AICAM_ERROR_UNAVAILABLE;
     }
-    if (mqtt_service_is_running()) {
+    if (mqtt_service_is_running() && !mqtt_service_is_connected()) {
         (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, timeout_ms);
     }
     return (mqtt_service_is_running() && mqtt_service_is_connected())
@@ -3449,7 +3449,7 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
                 UPLOAD_LOG("direct publish: all netifs failed, aborting\r\n");
                 return AICAM_ERROR_UNAVAILABLE;
             }
-            if (mqtt_service_is_running()) {
+            if (mqtt_service_is_running() && !mqtt_service_is_connected()) {
                 (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, wait_ms);
             }
         }
@@ -3463,7 +3463,17 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
                 if (puback_timeout > 60000) puback_timeout = 60000;
                 r = (mqtt_service_wait_for_event(MQTT_EVENT_PUBLISHED, AICAM_TRUE, puback_timeout) == AICAM_OK)
                     ? AICAM_OK : AICAM_ERROR;
+                if (r != AICAM_OK) {
+                    LOG_SVC_WARN("direct publish: MQTT puback wait failed (size=%lu)",
+                                 (unsigned long)jpeg_size);
+                }
+            } else {
+                LOG_SVC_WARN("direct publish: MQTT publish failed (rc=%d, size=%lu)",
+                             rc, (unsigned long)jpeg_size);
             }
+        } else {
+            LOG_SVC_WARN("direct publish: MQTT not connected (running=%d), capture dropped",
+                         mqtt_service_is_running());
         }
     } else if (g_up.cfg.upload_protocol == UPLOAD_PROTO_WEBHOOK) {
         UPLOAD_LOG("direct publish: network not ready, waiting up to %lu ms...\r\n",

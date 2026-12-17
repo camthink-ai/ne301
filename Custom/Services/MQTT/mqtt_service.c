@@ -2542,8 +2542,13 @@ aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bo
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
-    if(g_mqtt_service.config.data_report_qos == 0){
-        //if qos is 0, just wait for timeout
+    if (event_id == MQTT_EVENT_CONNECTED && mqtt_service_is_connected()) {
+        return AICAM_OK;
+    }
+
+    if (event_id == MQTT_EVENT_PUBLISHED &&
+        g_mqtt_service.config.data_report_qos == 0) {
+        // QoS 0 has no PUBACK; brief delay for socket flush
         osDelay(2000);
         return AICAM_OK;
     }
