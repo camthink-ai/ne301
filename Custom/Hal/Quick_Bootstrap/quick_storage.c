@@ -633,6 +633,12 @@ int quick_storage_read_snapshot_config(qs_snapshot_config_t *snapshot_config)
     result = qs_nvs_read_uint32(NVS_KEY_IMAGE_FAST_SKIP_FRAMES, &temp_u32);
     if (result == AICAM_OK) snapshot_config->fast_capture_skip_frames = temp_u32;
 
+    /* Same key as the image API. The config manager may still be starting. */
+    if (qs_nvs_read_uint32(NVS_KEY_IMAGE_EXPOSURE_CAP, &temp_u32) == AICAM_OK) {
+        snapshot_config->exposure_cap_us = temp_u32;
+        snapshot_config->has_exposure_cap = 1;
+    }
+
     result = qs_nvs_read_uint32(NVS_KEY_IMAGE_FAST_RESOLUTION, &temp_u32);
     if (result == AICAM_OK) snapshot_config->fast_capture_resolution = temp_u32;
 

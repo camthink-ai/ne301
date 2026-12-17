@@ -257,6 +257,12 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
 #endif
     }
 
+    /* QS can stream before device_service_init. Apply the validated cap to
+     * both the driver and the ISP before choosing a seed or starting pipes. */
+    if (cfg->has_exposure_cap && camera_exposure_cap_set(cfg->exposure_cap_us) != AICAM_OK) {
+        QB_LOGW("Ignoring invalid exposure cap %lu", (unsigned long)cfg->exposure_cap_us);
+    }
+
 #if QS_AE_VERIFY_ENABLE
     /* Resume AE from the last verified point instead of the black frame.
      * Mode-aware seed: the NVS record holds DAY-converged values (visible
