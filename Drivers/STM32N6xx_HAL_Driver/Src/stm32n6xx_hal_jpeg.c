@@ -16,6 +16,27 @@
   *           + IRQ handler management
   *           + Peripheral State and Error functions
   *
+  * @note    [NE301 LOCAL HAL PATCHES — PRESERVE ON STM32CubeN6 HAL UPGRADES]
+  *          1) EOCF / ENDING_DMA concurrency & non-blocking channel reset:
+  *             - Added JPEG_DMA_ResetIdleChannel() for channels that already
+  *               completed in HW (EN==0 && IDLE==1) when EOCF fires: avoids
+  *               HAL_DMA_Abort_IT() SUSPF deadlock AND avoids blocking
+  *               HAL_DMA_Abort() inside JPEG_IRQHandler (where HAL_GetTick()
+  *               cannot advance because TIM2 tick IRQ has lower priority).
+  *             - Added JPEG_CONTEXT_ENDING_DMA idempotency guard in
+  *               JPEG_DMA_EndProcess(), and synchronized SUSP/SUSPF cleanup in
+  *               JPEG_DMAInCpltCallback() / JPEG_DMAOutCpltCallback().
+  *             - Requires JPEG_IRQn and HPDMA1 JPEG channel IRQs to share the
+  *               same NVIC priority (see Appli/Core/Src/jpeg.c & hpdma.c).
+  *          2) Hybrid DMA decode (HAL_JPEG_Decode_HybridDMA / JPEG_CONTEXT_HYBRID_IN_IT):
+  *             - On STM32N657 silicon, HPDMA1_REQUEST_JPEG_RX stalls at any
+  *               block boundary (CBR1.BNDT == 0, including Normal reload,
+  *               Linked-List node transition, and 2D RepeatBlock) if JPEG->SR.IFTF
+  *               is already asserted when the next block arms.
+  *             - Hybrid mode feeds compressed JPEG input (~10% of data, exact
+  *               byte length) via JPEG_IT_IFT/IFNF while streaming uncompressed
+  *               YCbCr output (~90% of data) via HPDMA1 output DMA.
+  *
   ******************************************************************************
   * @attention
   *
@@ -274,6 +295,7 @@
 #define JPEG_CONTEXT_CUSTOM_TABLES  ((uint32_t)0x00004000)  /* JPEG context : Use custom quantization tables */
 
 #define JPEG_CONTEXT_ENDING_DMA     ((uint32_t)0x00008000)  /* JPEG context : ending with DMA in progress */
+#define JPEG_CONTEXT_HYBRID_IN_IT   ((uint32_t)0x00010000)  /* JPEG context : IT input FIFO + DMA output FIFO */
 
 #define JPEG_PROCESS_ONGOING        ((uint32_t)0x00000000)  /* Process is on going */
 #define JPEG_PROCESS_DONE           ((uint32_t)0x00000001)  /* Process is done (ends) */
@@ -472,6 +494,7 @@ static void JPEG_StoreOutputData(JPEG_HandleTypeDef *hjpeg, uint32_t nbOutputWor
 static uint32_t JPEG_GetQuality(const JPEG_HandleTypeDef *hjpeg);
 
 static HAL_StatusTypeDef JPEG_DMA_StartProcess(JPEG_HandleTypeDef *hjpeg);
+static void JPEG_DMA_ResetIdleChannel(DMA_HandleTypeDef *hdma);
 static void JPEG_DMA_ContinueProcess(JPEG_HandleTypeDef *hjpeg);
 static void JPEG_DMA_EndProcess(JPEG_HandleTypeDef *hjpeg);
 static void JPEG_DMA_PollResidualData(JPEG_HandleTypeDef *hjpeg);
@@ -1915,7 +1938,7 @@ HAL_StatusTypeDef  HAL_JPEG_Encode_DMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pData
       hjpeg->State = HAL_JPEG_STATE_BUSY_ENCODING;
 
       /*Set the Context to Encode with DMA*/
-      hjpeg->Context &= ~(JPEG_CONTEXT_OPERATION_MASK | JPEG_CONTEXT_METHOD_MASK);
+      hjpeg->Context &= ~(JPEG_CONTEXT_OPERATION_MASK | JPEG_CONTEXT_METHOD_MASK | JPEG_CONTEXT_HYBRID_IN_IT);
       hjpeg->Context |= (JPEG_CONTEXT_ENCODE | JPEG_CONTEXT_DMA);
 
       /*Store In/out buffers pointers and size*/
@@ -1987,7 +2010,7 @@ HAL_StatusTypeDef  HAL_JPEG_Decode_DMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pData
     hjpeg->State = HAL_JPEG_STATE_BUSY_DECODING;
 
     /*Set the Context to Decode with DMA*/
-    hjpeg->Context &= ~(JPEG_CONTEXT_OPERATION_MASK | JPEG_CONTEXT_METHOD_MASK);
+    hjpeg->Context &= ~(JPEG_CONTEXT_OPERATION_MASK | JPEG_CONTEXT_METHOD_MASK | JPEG_CONTEXT_HYBRID_IN_IT);
     hjpeg->Context |= (JPEG_CONTEXT_DECODE | JPEG_CONTEXT_DMA);
 
     /*Store In/out buffers pointers and size*/
@@ -2026,6 +2049,64 @@ HAL_StatusTypeDef  HAL_JPEG_Decode_DMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pData
 }
 
 /**
+  * @brief  Starts JPEG decoding with IT-driven input FIFO and DMA-driven output FIFO.
+  *         Avoids STM32N6 HPDMA JPEG_RX block-boundary stalls while keeping high-bandwidth
+  *         uncompressed YCbCr output (~90% of traffic) on HPDMA.
+  * @param  hjpeg pointer to a JPEG_HandleTypeDef structure
+  * @param  pDataIn Pointer to the Input JPEG bitstream buffer (exact byte length supported)
+  * @param  InDataLength size in bytes of the Input buffer
+  * @param  pDataOutMCU Pointer to the Output YCbCr DMA buffer
+  * @param  OutDataLength size in bytes of the Output buffer
+  * @retval HAL status
+  */
+HAL_StatusTypeDef HAL_JPEG_Decode_HybridDMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pDataIn, uint32_t InDataLength,
+                                            uint8_t *pDataOutMCU, uint32_t OutDataLength)
+{
+  assert_param((InDataLength >= 4UL));
+  assert_param((OutDataLength >= 4UL));
+
+  if ((hjpeg == NULL) || (pDataIn == NULL) || (pDataOutMCU == NULL))
+  {
+    return HAL_ERROR;
+  }
+
+  __HAL_LOCK(hjpeg);
+
+  if (hjpeg->State == HAL_JPEG_STATE_READY)
+  {
+    hjpeg->State = HAL_JPEG_STATE_BUSY_DECODING;
+
+    hjpeg->Context &= ~(JPEG_CONTEXT_OPERATION_MASK | JPEG_CONTEXT_METHOD_MASK | JPEG_CONTEXT_HYBRID_IN_IT);
+    hjpeg->Context |= (JPEG_CONTEXT_DECODE | JPEG_CONTEXT_DMA | JPEG_CONTEXT_HYBRID_IN_IT);
+
+    hjpeg->pJpegInBuffPtr = pDataIn;
+    hjpeg->pJpegOutBuffPtr = pDataOutMCU;
+    hjpeg->InDataLength = InDataLength;
+    hjpeg->OutDataLength = OutDataLength;
+
+    hjpeg->JpegInCount = 0;
+    hjpeg->JpegOutCount = 0;
+
+    JPEG_Init_Process(hjpeg);
+
+    if (JPEG_DMA_StartProcess(hjpeg) != HAL_OK)
+    {
+      hjpeg->Context &= ~JPEG_CONTEXT_HYBRID_IN_IT;
+      hjpeg->State = HAL_JPEG_STATE_ERROR;
+      __HAL_UNLOCK(hjpeg);
+      return HAL_ERROR;
+    }
+  }
+  else
+  {
+    __HAL_UNLOCK(hjpeg);
+    return HAL_BUSY;
+  }
+
+  return HAL_OK;
+}
+
+/**
   * @brief  Pause the JPEG Input/Output processing
   * @param  hjpeg pointer to a JPEG_HandleTypeDef structure that contains
   *         the configuration information for JPEG module
@@ -2046,14 +2127,24 @@ HAL_StatusTypeDef  HAL_JPEG_Pause(JPEG_HandleTypeDef *hjpeg, uint32_t XferSelect
     if ((XferSelection & JPEG_PAUSE_RESUME_INPUT) == JPEG_PAUSE_RESUME_INPUT)
     {
       hjpeg->Context |= JPEG_CONTEXT_PAUSE_INPUT;
-      mask |= JPEG_DMA_IDMA;
+      if ((hjpeg->Context & JPEG_CONTEXT_HYBRID_IN_IT) != 0UL)
+      {
+        __HAL_JPEG_DISABLE_IT(hjpeg, JPEG_IT_IFT | JPEG_IT_IFNF);
+      }
+      else
+      {
+        mask |= JPEG_DMA_IDMA;
+      }
     }
     if ((XferSelection & JPEG_PAUSE_RESUME_OUTPUT) == JPEG_PAUSE_RESUME_OUTPUT)
     {
       hjpeg->Context |= JPEG_CONTEXT_PAUSE_OUTPUT;
       mask |= JPEG_DMA_ODMA;
     }
-    JPEG_DISABLE_DMA(hjpeg, mask);
+    if (mask != 0UL)
+    {
+      JPEG_DISABLE_DMA(hjpeg, mask);
+    }
 
   }
   else if ((hjpeg->Context & JPEG_CONTEXT_METHOD_MASK) == JPEG_CONTEXT_IT)
@@ -2279,7 +2370,7 @@ HAL_StatusTypeDef HAL_JPEG_Abort(JPEG_HandleTypeDef *hjpeg)
   hjpeg->JpegOutCount = 0;
 
   /*Reset the Context Pause*/
-  hjpeg->Context &= ~(JPEG_CONTEXT_PAUSE_INPUT | JPEG_CONTEXT_PAUSE_OUTPUT);
+  hjpeg->Context &= ~(JPEG_CONTEXT_PAUSE_INPUT | JPEG_CONTEXT_PAUSE_OUTPUT | JPEG_CONTEXT_HYBRID_IN_IT);
 
   /* Change the DMA state*/
   if (hjpeg->ErrorCode != HAL_JPEG_ERROR_NONE)
@@ -3722,51 +3813,54 @@ static HAL_StatusTypeDef JPEG_DMA_StartProcess(JPEG_HandleTypeDef *hjpeg)
   hjpeg->hdmaout->XferAbortCallback = JPEG_DMAOutAbortCallback;
 
   /*DMA transfer size must be a multiple of 4 bytes i.e multiple of 32bits words*/
-  hjpeg->InDataLength = hjpeg->InDataLength - (hjpeg->InDataLength % 4UL);
-
-  /*DMA transfer size must be a multiple of 4 bytes i.e multiple of 32bits words*/
   hjpeg->OutDataLength = hjpeg->OutDataLength - (hjpeg->OutDataLength % 4UL);
 
-  if ((hjpeg->hdmain->Mode & DMA_LINKEDLIST) == DMA_LINKEDLIST)
+  if ((hjpeg->Context & JPEG_CONTEXT_HYBRID_IN_IT) == 0UL)
   {
-    if (hjpeg->hdmain->LinkedListQueue != NULL)
+    /*DMA transfer size must be a multiple of 4 bytes i.e multiple of 32bits words*/
+    hjpeg->InDataLength = hjpeg->InDataLength - (hjpeg->InDataLength % 4UL);
+
+    if ((hjpeg->hdmain->Mode & DMA_LINKEDLIST) == DMA_LINKEDLIST)
     {
-      /* Set DMA data size */
-      hjpeg->hdmain->LinkedListQueue->Head->LinkRegisters[NODE_CBR1_DEFAULT_OFFSET] = hjpeg->InDataLength;
-
-      /* Set DMA source address */
-      hjpeg->hdmain->LinkedListQueue->Head->LinkRegisters[NODE_CSAR_DEFAULT_OFFSET] = (uint32_t)hjpeg->pJpegInBuffPtr;
-
-      /* Set DMA destination address */
-      hjpeg->hdmain->LinkedListQueue->Head->LinkRegisters[NODE_CDAR_DEFAULT_OFFSET] = (uint32_t)&hjpeg->Instance->DIR;
-
-      if (HAL_DMAEx_List_Start_IT(hjpeg->hdmain) != HAL_OK)
+      if (hjpeg->hdmain->LinkedListQueue != NULL)
       {
+        /* Set DMA data size */
+        hjpeg->hdmain->LinkedListQueue->Head->LinkRegisters[NODE_CBR1_DEFAULT_OFFSET] = hjpeg->InDataLength;
+
+        /* Set DMA source address */
+        hjpeg->hdmain->LinkedListQueue->Head->LinkRegisters[NODE_CSAR_DEFAULT_OFFSET] = (uint32_t)hjpeg->pJpegInBuffPtr;
+
+        /* Set DMA destination address */
+        hjpeg->hdmain->LinkedListQueue->Head->LinkRegisters[NODE_CDAR_DEFAULT_OFFSET] = (uint32_t)&hjpeg->Instance->DIR;
+
+        if (HAL_DMAEx_List_Start_IT(hjpeg->hdmain) != HAL_OK)
+        {
+          return HAL_ERROR;
+        }
+      }
+      else
+      {
+        /* Set the JPEG State to ready */
+        hjpeg->State = HAL_JPEG_STATE_READY;
+
+        /* Update JPEG error code */
+        hjpeg->ErrorCode |= HAL_JPEG_ERROR_DMA;
+
+        /* Process Unlocked */
+        __HAL_UNLOCK(hjpeg);
+
         return HAL_ERROR;
       }
     }
     else
     {
-      /* Set the JPEG State to ready */
-      hjpeg->State = HAL_JPEG_STATE_READY;
-
-      /* Update JPEG error code */
-      hjpeg->ErrorCode |= HAL_JPEG_ERROR_DMA;
-
-      /* Process Unlocked */
-      __HAL_UNLOCK(hjpeg);
-
-      return HAL_ERROR;
-    }
-  }
-  else
-  {
-    /* Start DMA FIFO In transfer */
-    if (HAL_DMA_Start_IT(hjpeg->hdmain, (uint32_t)hjpeg->pJpegInBuffPtr, (uint32_t)&hjpeg->Instance->DIR,
-                         hjpeg->InDataLength)  != HAL_OK)
-    {
-      hjpeg->ErrorCode |= HAL_JPEG_ERROR_DMA;
-      return HAL_ERROR;
+      /* Start DMA FIFO In transfer */
+      if (HAL_DMA_Start_IT(hjpeg->hdmain, (uint32_t)hjpeg->pJpegInBuffPtr, (uint32_t)&hjpeg->Instance->DIR,
+                           hjpeg->InDataLength)  != HAL_OK)
+      {
+        hjpeg->ErrorCode |= HAL_JPEG_ERROR_DMA;
+        return HAL_ERROR;
+      }
     }
   }
 
@@ -3813,10 +3907,47 @@ static HAL_StatusTypeDef JPEG_DMA_StartProcess(JPEG_HandleTypeDef *hjpeg)
     }
   }
 
-  /* Enable JPEG In/Out DMA requests*/
-  JPEG_ENABLE_DMA(hjpeg, JPEG_DMA_IDMA | JPEG_DMA_ODMA);
+  /* Enable JPEG In/Out DMA requests (or IT input + DMA output in hybrid mode) */
+  if ((hjpeg->Context & JPEG_CONTEXT_HYBRID_IN_IT) != 0UL)
+  {
+    JPEG_ENABLE_DMA(hjpeg, JPEG_DMA_ODMA);
+    __HAL_JPEG_ENABLE_IT(hjpeg, JPEG_IT_IFT | JPEG_IT_IFNF);
+  }
+  else
+  {
+    JPEG_ENABLE_DMA(hjpeg, JPEG_DMA_IDMA | JPEG_DMA_ODMA);
+  }
 
   return HAL_OK;
+}
+
+/**
+  * @brief  Reset a DMA channel that is already disabled/idle in hardware without
+  *         blocking on SUSPF (safe to call from JPEG_IRQHandler).
+  * @param  hdma pointer to a DMA_HandleTypeDef structure.
+  * @retval None
+  */
+static void JPEG_DMA_ResetIdleChannel(DMA_HandleTypeDef *hdma)
+{
+  /* Never call blocking HAL_DMA_Abort() inside JPEG_IRQHandler: it sets SUSP
+   * and spins on SUSPF using HAL_GetTick(), which cannot advance when TIM tick
+   * priority is lower than JPEG_IRQn (and SUSPF never fires on an idle channel). */
+  __HAL_DMA_DISABLE_IT(hdma, (DMA_IT_TC | DMA_IT_HT | DMA_IT_DTE | DMA_IT_ULE |
+                              DMA_IT_USE | DMA_IT_SUSP | DMA_IT_TO));
+  hdma->Instance->CCR &= ~DMA_CCR_SUSP;
+  hdma->Instance->CCR |= DMA_CCR_RESET;
+  __HAL_DMA_CLEAR_FLAG(hdma, (DMA_FLAG_TC | DMA_FLAG_HT | DMA_FLAG_DTE | DMA_FLAG_ULE |
+                              DMA_FLAG_USE | DMA_FLAG_SUSP | DMA_FLAG_TO));
+  hdma->State = HAL_DMA_STATE_READY;
+  if ((hdma->Mode & DMA_LINKEDLIST) == DMA_LINKEDLIST)
+  {
+    if (hdma->LinkedListQueue != NULL)
+    {
+      hdma->LinkedListQueue->State = HAL_DMA_QUEUE_STATE_READY;
+    }
+    hdma->Instance->CBR1 = 0U;
+  }
+  __HAL_UNLOCK(hdma);
 }
 
 /**
@@ -3828,6 +3959,23 @@ static HAL_StatusTypeDef JPEG_DMA_StartProcess(JPEG_HandleTypeDef *hjpeg)
 static void JPEG_DMA_ContinueProcess(JPEG_HandleTypeDef *hjpeg)
 {
   uint32_t itflag = hjpeg->Instance->SR;
+
+  /* Hybrid mode: service input FIFO via IT while output streams via HPDMA */
+  if (((hjpeg->Context & JPEG_CONTEXT_HYBRID_IN_IT) != 0UL) &&
+      ((hjpeg->Context & (JPEG_CONTEXT_PAUSE_INPUT | JPEG_CONTEXT_ENDING_DMA)) == 0UL))
+  {
+    while (((hjpeg->Instance->SR & JPEG_FLAG_IFTF) != 0UL) &&
+           ((hjpeg->Context & JPEG_CONTEXT_PAUSE_INPUT) == 0UL))
+    {
+      JPEG_ReadInputData(hjpeg, JPEG_FIFO_TH_SIZE);
+    }
+    if (((hjpeg->Instance->SR & JPEG_FLAG_IFNFF) != 0UL) &&
+        ((hjpeg->Context & JPEG_CONTEXT_PAUSE_INPUT) == 0UL))
+    {
+      JPEG_ReadInputData(hjpeg, 1UL);
+    }
+    itflag = hjpeg->Instance->SR;
+  }
 
   /*End of header processing flag rises*/
   if ((hjpeg->Context & JPEG_CONTEXT_OPERATION_MASK) == JPEG_CONTEXT_DECODE)
@@ -3874,14 +4022,34 @@ static void JPEG_DMA_ContinueProcess(JPEG_HandleTypeDef *hjpeg)
 
     if (hjpeg->hdmain->State == HAL_DMA_STATE_BUSY)
     {
-      /* Stop the DMA In Xfer*/
-      (void) HAL_DMA_Abort_IT(hjpeg->hdmain);
+      if (((hjpeg->hdmain->Instance->CCR & DMA_CCR_EN) == 0UL) &&
+          ((hjpeg->hdmain->Instance->CSR & DMA_FLAG_IDLE) != 0UL))
+      {
+        JPEG_DMA_ResetIdleChannel(hjpeg->hdmain);
+      }
+      else
+      {
+        /* Stop the DMA In Xfer*/
+        (void) HAL_DMA_Abort_IT(hjpeg->hdmain);
+      }
     }
 
     if (hjpeg->hdmaout->State == HAL_DMA_STATE_BUSY)
     {
-      /* Stop the DMA out Xfer*/
-      (void) HAL_DMA_Abort_IT(hjpeg->hdmaout);
+      /* If the output DMA channel already finished in hardware (EN==0 && IDLE==1)
+       * while its TC IRQ is still pending, HAL_DMA_Abort_IT() sets SUSP on an
+       * idle channel and SUSPF never fires, deadlocking JPEG_CONTEXT_ENDING_DMA. */
+      if (((hjpeg->hdmaout->Instance->CCR & DMA_CCR_EN) == 0UL) &&
+          ((hjpeg->hdmaout->Instance->CSR & DMA_FLAG_IDLE) != 0UL))
+      {
+        JPEG_DMA_ResetIdleChannel(hjpeg->hdmaout);
+        JPEG_DMA_EndProcess(hjpeg);
+      }
+      else
+      {
+        /* Stop the DMA out Xfer*/
+        (void) HAL_DMA_Abort_IT(hjpeg->hdmaout);
+      }
     }
     else
     {
@@ -3899,6 +4067,13 @@ static void JPEG_DMA_ContinueProcess(JPEG_HandleTypeDef *hjpeg)
 static void JPEG_DMA_EndProcess(JPEG_HandleTypeDef *hjpeg)
 {
   uint32_t tmpContext;
+
+  /* Guard against duplicate finalization if already completed */
+  if ((hjpeg->Context & JPEG_CONTEXT_ENDING_DMA) == 0UL)
+  {
+    return;
+  }
+
   hjpeg->JpegOutCount = hjpeg->OutDataLength - JPEG_GET_DMA_REMAIN_DATA(hjpeg->hdmaout);
 
   /*if Output Buffer is full, call HAL_JPEG_DataReadyCallback*/
@@ -4116,7 +4291,23 @@ static void JPEG_DMAInCpltCallback(DMA_HandleTypeDef *hdma)
     }
 
     /* JPEG Conversion still on going : Enable the JPEG IT */
-    __HAL_JPEG_ENABLE_IT(hjpeg, JPEG_IT_EOC | JPEG_IT_HPD);
+    {
+      uint32_t reenable_it = JPEG_IT_EOC | JPEG_IT_HPD;
+      if (((hjpeg->Context & JPEG_CONTEXT_HYBRID_IN_IT) != 0UL) &&
+          ((hjpeg->Context & JPEG_CONTEXT_PAUSE_INPUT) == 0UL))
+      {
+        reenable_it |= (JPEG_IT_IFT | JPEG_IT_IFNF);
+      }
+      __HAL_JPEG_ENABLE_IT(hjpeg, reenable_it);
+    }
+  }
+  else if ((hjpeg->Context & JPEG_CONTEXT_ENDING_DMA) != 0UL)
+  {
+    /* Input DMA completed concurrently with EOCF's HAL_DMA_Abort_IT():
+     * clear SUSP/SUSPIE on the input channel only; output finalization belongs
+     * to hdmaout (JPEG_DMAOutAbortCallback / JPEG_DMAOutCpltCallback). */
+    hdma->Instance->CCR &= ~(DMA_CCR_SUSP | DMA_CCR_SUSPIE);
+    __HAL_DMA_CLEAR_FLAG(hdma, DMA_FLAG_SUSP);
   }
 }
 
@@ -4167,7 +4358,23 @@ static void JPEG_DMAOutCpltCallback(DMA_HandleTypeDef *hdma)
     }
 
     /* JPEG Conversion still on going : Enable the JPEG IT */
-    __HAL_JPEG_ENABLE_IT(hjpeg, JPEG_IT_EOC | JPEG_IT_HPD);
+    {
+      uint32_t reenable_it = JPEG_IT_EOC | JPEG_IT_HPD;
+      if (((hjpeg->Context & JPEG_CONTEXT_HYBRID_IN_IT) != 0UL) &&
+          ((hjpeg->Context & JPEG_CONTEXT_PAUSE_INPUT) == 0UL))
+      {
+        reenable_it |= (JPEG_IT_IFT | JPEG_IT_IFNF);
+      }
+      __HAL_JPEG_ENABLE_IT(hjpeg, reenable_it);
+    }
+  }
+  else if ((hjpeg->Context & JPEG_CONTEXT_ENDING_DMA) != 0UL)
+  {
+    /* Output DMA completed concurrently with EOCF's HAL_DMA_Abort_IT():
+     * SUSPF will never fire for an already-completed channel, so finalize now. */
+    hdma->Instance->CCR &= ~(DMA_CCR_SUSP | DMA_CCR_SUSPIE);
+    __HAL_DMA_CLEAR_FLAG(hdma, DMA_FLAG_SUSP);
+    JPEG_DMA_EndProcess(hjpeg);
   }
 }
 

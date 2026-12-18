@@ -104,8 +104,8 @@ static void fault_dump_frames(uint32_t exc_return, uint32_t entry_sp)
 /* External variables --------------------------------------------------------*/
 extern DMA_HandleTypeDef handle_HPDMA1_Channel7;
 extern DMA_HandleTypeDef handle_HPDMA1_Channel6;
-extern DMA_HandleTypeDef handle_HPDMA1_Channel1;
-extern DMA_HandleTypeDef handle_HPDMA1_Channel0;
+extern DMA_HandleTypeDef handle_HPDMA1_Channel13;
+extern DMA_HandleTypeDef handle_HPDMA1_Channel12;
 extern JPEG_HandleTypeDef hjpeg;
 extern DMA_NodeTypeDef Node_GPDMA1_Channel6;
 extern DMA_QListTypeDef List_GPDMA1_Channel6;
@@ -514,31 +514,31 @@ void GPDMA1_Channel9_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles HPDMA1 Channel 0 global interrupt.
+  * @brief This function handles HPDMA1 Channel 12 global interrupt.
   */
-void HPDMA1_Channel0_IRQHandler(void)
+void HPDMA1_Channel12_IRQHandler(void)
 {
-  /* USER CODE BEGIN HPDMA1_Channel0_IRQn 0 */
+  /* USER CODE BEGIN HPDMA1_Channel12_IRQn 0 */
 
-  /* USER CODE END HPDMA1_Channel0_IRQn 0 */
-  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel0);
-  /* USER CODE BEGIN HPDMA1_Channel0_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel12_IRQn 0 */
+  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel12);
+  /* USER CODE BEGIN HPDMA1_Channel12_IRQn 1 */
 
-  /* USER CODE END HPDMA1_Channel0_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel12_IRQn 1 */
 }
 
 /**
-  * @brief This function handles HPDMA1 Channel 1 global interrupt.
+  * @brief This function handles HPDMA1 Channel 13 global interrupt.
   */
-void HPDMA1_Channel1_IRQHandler(void)
+void HPDMA1_Channel13_IRQHandler(void)
 {
-  /* USER CODE BEGIN HPDMA1_Channel1_IRQn 0 */
+  /* USER CODE BEGIN HPDMA1_Channel13_IRQn 0 */
 
-  /* USER CODE END HPDMA1_Channel1_IRQn 0 */
-  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel1);
-  /* USER CODE BEGIN HPDMA1_Channel1_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel13_IRQn 0 */
+  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel13);
+  /* USER CODE BEGIN HPDMA1_Channel13_IRQn 1 */
 
-  /* USER CODE END HPDMA1_Channel1_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel13_IRQn 1 */
 }
 /**
 * @brief This function handles GPDMA1 Channel 1 global interrupt.

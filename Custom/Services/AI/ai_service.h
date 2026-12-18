@@ -184,6 +184,20 @@ aicam_bool_t ai_pipeline_is_running(void);
 aicam_bool_t ai_pipeline_is_initialized(void);
 
 /**
+ * @brief Mark entry into / exit from a temporary pipeline stop-reconfig-restart window.
+ *        Nestable; while active, Video Hub auto-restart and preview heal paths will not
+ *        prematurely start the pipeline.
+ */
+void ai_pipeline_reconfig_enter(void);
+void ai_pipeline_reconfig_exit(void);
+
+/**
+ * @brief Check if AI pipeline is currently undergoing model reload or stream reconfiguration
+ * @return AICAM_TRUE while a temporary stop/reconfig/restart is in progress
+ */
+aicam_bool_t ai_pipeline_is_reconfiguring(void);
+
+/**
  * @brief Get AI node handle
  * @return AI node handle or NULL if not initialized
  */

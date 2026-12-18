@@ -331,7 +331,9 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
     if (device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE1_PARAM, (uint8_t *)&cur_pipe1, sizeof(cur_pipe1)) != 0) {
         return AICAM_ERROR_IO;
     }
+    jpegc_session_lock();
     if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&jp, sizeof(jp)) != 0) {
+        jpegc_session_unlock();
         return AICAM_ERROR_IO;
     }
     jp.ImageWidth = (uint32_t)cur_pipe1.width;
@@ -339,6 +341,7 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
     jp.ChromaSubsampling = JPEG_420_SUBSAMPLING;
     jp.ImageQuality = (cfg->fast_capture_jpeg_quality == 0) ? ENC_DEFAULT_IMAGE_QUALITY : cfg->fast_capture_jpeg_quality;
     (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&jp, sizeof(jp));
+    jpegc_session_unlock();
 
     return 0;
 }
@@ -790,23 +793,28 @@ static void qs_snapshot_thread(void *argument)
 
     /* JPEG encode using pipe1 buffer */
     if (s_main_fb && s_main_fb_size > 0) {
+        jpegc_session_lock();
         if (device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
             unsigned char *out = NULL;
             int out_len = device_ioctl(s_jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)&out, 0);
             if (out && out_len > 0) {
                 /* detach from jpegc internal ownership (see quick_readme.md) */
                 (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_UNSHARE_ENC_BUFFER, out, 0);
+                jpegc_session_unlock();
                 s_jpeg_data = (uint8_t *)out;
                 s_jpeg_size = (size_t)out_len;
                 (void)osEventFlagsSet(s_evt, QS_FLAG_JPEG_READY);
                 QT_TRACE("[QS] ", "jpeg %luB", (unsigned long)s_jpeg_size);
                 qt_prof_step(&prof, "[QS] snap:jpeg ");
             } else {
+                jpegc_session_unlock();
                 QT_TRACE("[QS] ", "jpeg out fail %d", out_len);
                 (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
                 osThreadExit();
                 return;
             }
+        } else {
+            jpegc_session_unlock();
         }
     }
 
@@ -947,6 +955,7 @@ static void qs_ai_thread(void *argument)
 
                 /* Encode AI-overlay JPEG (same lifecycle rules as s_jpeg_data). */
                 jpegc_params_t enc_params = {0};
+                jpegc_session_lock();
                 if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
                     if (device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
                         if (s_jpeg_dev && device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
@@ -963,6 +972,7 @@ static void qs_ai_thread(void *argument)
                         }
                     }
                 }
+                jpegc_session_unlock();
             }
         }
     }

@@ -54,8 +54,8 @@ void UsageFault_Handler(void);
 void SecureFault_Handler(void);
 void DebugMon_Handler(void);
 void JPEG_IRQHandler(void);
-void HPDMA1_Channel0_IRQHandler(void);
-void HPDMA1_Channel1_IRQHandler(void);
+void HPDMA1_Channel12_IRQHandler(void);
+void HPDMA1_Channel13_IRQHandler(void);
 void HPDMA1_Channel2_IRQHandler(void);
 void HPDMA1_Channel3_IRQHandler(void);
 void HPDMA1_Channel4_IRQHandler(void);
@@ -78,7 +78,7 @@ void SDMMC1_IRQHandler(void);
 void USB1_OTG_HS_IRQHandler(void);
 void USB2_OTG_HS_IRQHandler(void);
 /* USER CODE BEGIN EFP */
-
+void IWDG_IRQHandler(void);
 /* USER CODE END EFP */
 
 #ifdef __cplusplus

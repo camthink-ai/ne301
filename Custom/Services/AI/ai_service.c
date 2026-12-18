@@ -647,6 +647,31 @@ void ai_pipeline_deinit(void)
     LOG_SVC_INFO("AI pipelines deinitialized");
 }
 
+static volatile uint32_t s_pipeline_reconfig_depth = 0;
+
+void ai_pipeline_reconfig_enter(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    s_pipeline_reconfig_depth++;
+    __set_PRIMASK(primask);
+}
+
+void ai_pipeline_reconfig_exit(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (s_pipeline_reconfig_depth > 0) {
+        s_pipeline_reconfig_depth--;
+    }
+    __set_PRIMASK(primask);
+}
+
+aicam_bool_t ai_pipeline_is_reconfiguring(void)
+{
+    return (s_pipeline_reconfig_depth > 0) ? AICAM_TRUE : AICAM_FALSE;
+}
+
 aicam_bool_t ai_pipeline_is_running(void)
 {
     return g_ai_service.camera_pipeline_running && g_ai_service.ai_pipeline_running;
@@ -1393,6 +1418,14 @@ aicam_result_t ai_load_model(uintptr_t model_ptr)
 
 aicam_result_t ai_unload_model(void)
 {
+    if (!g_ai_service.ai_pipeline_initialized || !g_ai_service.ai_node) {
+        return AICAM_OK;
+    }
+
+    // Drop any telemetry beat latched against the outgoing model before
+    // freeing its postprocess class-label/keypoint metadata.
+    ai_telemetry_invalidate_snapshot();
+
     aicam_result_t result = video_ai_node_unload_model(g_ai_service.ai_node);
     if (result != AICAM_OK) {
         LOG_SVC_ERROR("Failed to unload AI model: %d", result);
@@ -1425,7 +1458,7 @@ aicam_result_t ai_get_model_info(nn_model_info_t *model_info)
 }
 
 
-aicam_result_t ai_reload_model(void)
+static aicam_result_t ai_reload_model_inner(void)
 {
     //stop ai pipeline
     ai_pipeline_stop();
@@ -1483,6 +1516,14 @@ aicam_result_t ai_reload_model(void)
     return AICAM_OK;
 }
 
+aicam_result_t ai_reload_model(void)
+{
+    ai_pipeline_reconfig_enter();
+    aicam_result_t result = ai_reload_model_inner();
+    ai_pipeline_reconfig_exit();
+    return result;
+}
+
 /* Restart the AI pipelines after a model reload, but only when the Video Hub
  * currently has subscribers. See ai_reload_model() for the rationale. */
 static aicam_result_t ai_reload_model_restart_pipeline(void)
@@ -1524,7 +1565,9 @@ aicam_result_t ai_service_apply_stream_params(const video_stream_param_t *overri
         if (created) osMutexDelete(created);
     }
     osMutexAcquire(s_apply_mtx, osWaitForever);
+    ai_pipeline_reconfig_enter();
     aicam_result_t result = apply_stream_params_locked(override);
+    ai_pipeline_reconfig_exit();
     osMutexRelease(s_apply_mtx);
     return result;
 }
@@ -2919,10 +2962,12 @@ aicam_result_t ai_jpeg_decode(const uint8_t *jpeg_data,
     LOG_SVC_INFO("JPEG decode parameters: width:%d, height:%d, chroma_subsampling:%d", 
                  jpeg_dec_param.ImageWidth, jpeg_dec_param.ImageHeight, jpeg_dec_param.ChromaSubsampling);
     
+    jpegc_session_lock();
     aicam_result_t result = device_ioctl(jpeg_dev, JPEGC_CMD_SET_DEC_PARAM, 
                                         (uint8_t *)&jpeg_dec_param, 
                                         sizeof(jpegc_params_t));
     if (result != AICAM_OK) {
+        jpegc_session_unlock();
         LOG_SVC_ERROR("Failed to set JPEG decode parameters: %d", result);
         return result;
     }
@@ -2932,6 +2977,7 @@ aicam_result_t ai_jpeg_decode(const uint8_t *jpeg_data,
     result = device_ioctl(jpeg_dev, JPEGC_CMD_GET_DEC_INFO, 
                         (uint8_t *)&jpeg_dec_info, sizeof(jpegc_params_t));
     if (result != AICAM_OK) {
+        jpegc_session_unlock();
         LOG_SVC_ERROR("Failed to get JPEG decode info: %d", result);
         return result;
     }
@@ -2942,6 +2988,7 @@ aicam_result_t ai_jpeg_decode(const uint8_t *jpeg_data,
     result = device_ioctl(jpeg_dev, JPEGC_CMD_INPUT_DEC_BUFFER, 
                          (uint8_t *)jpeg_data, jpeg_size);
     if (result != AICAM_OK) {
+        jpegc_session_unlock();
         LOG_SVC_ERROR("Failed to input JPEG decode buffer: %d", result);
         return result;
     }
@@ -2951,6 +2998,7 @@ aicam_result_t ai_jpeg_decode(const uint8_t *jpeg_data,
     LOG_SVC_INFO("Output JPEG decode buffer");
     int raw_len = device_ioctl(jpeg_dev, JPEGC_CMD_OUTPUT_DEC_BUFFER, 
                               (uint8_t *)&raw_data, 0);
+    jpegc_session_unlock();
     if (raw_len <= 0) {
         LOG_SVC_ERROR("Failed to get JPEG decode output: %d", raw_len);
         return AICAM_ERROR;
@@ -2999,10 +3047,12 @@ aicam_result_t ai_jpeg_encode(const uint8_t *raw_data,
     jpeg_enc_param.ImageQuality = encode_config->quality;
     jpeg_enc_param.ColorSpace = JPEG_YCBCR_COLORSPACE;
     
+    jpegc_session_lock();
     aicam_result_t result = device_ioctl(jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, 
                                         (uint8_t *)&jpeg_enc_param, 
                                         sizeof(jpegc_params_t));
     if (result != AICAM_OK) {
+        jpegc_session_unlock();
         LOG_SVC_ERROR("Failed to set JPEG encode parameters: %d", result);
         return result;
     }
@@ -3011,6 +3061,7 @@ aicam_result_t ai_jpeg_encode(const uint8_t *raw_data,
     result = device_ioctl(jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, 
                          (uint8_t *)raw_data, raw_size);
     if (result != AICAM_OK) {
+        jpegc_session_unlock();
         LOG_SVC_ERROR("Failed to input JPEG encode buffer: %d", result);
         return result;
     }
@@ -3019,6 +3070,7 @@ aicam_result_t ai_jpeg_encode(const uint8_t *raw_data,
     uint8_t *jpeg_data = NULL;
     int jpeg_len = device_ioctl(jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, 
                                (uint8_t *)&jpeg_data, 0);
+    jpegc_session_unlock();
     if (jpeg_len <= 0) {
         LOG_SVC_ERROR("Failed to get JPEG encode output: %d", jpeg_len);
         return AICAM_ERROR;

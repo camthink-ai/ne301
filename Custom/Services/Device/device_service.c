@@ -2802,9 +2802,11 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
 
     // 3.5 configure JPEG encoder (allocates the output buffer — keep this
     //     after every step that can still fail, so no orphaned allocation)
+    jpegc_session_lock();
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&jpeg_param, sizeof(jpegc_params_t));
     if (ret != 0)
     {
+        jpegc_session_unlock();
         result = AICAM_ERROR_IO;
         goto cleanup;
     }
@@ -2822,6 +2824,7 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&jpeg_param, sizeof(jpegc_params_t));
     if (ret != 0)
     {
+        jpegc_session_unlock();
         result = AICAM_ERROR_IO;
         goto cleanup;
     }
@@ -2830,12 +2833,14 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_INPUT_ENC_BUFFER, fb, fb_len);
     if (ret != 0)
     {
+        jpegc_session_unlock();
         LOG_SVC_WARN("JPEG encode failed :%d", ret);
         result = AICAM_ERROR_INVALID_PARAM;
         goto cleanup;
     }
 
     *out_len = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)buffer, 0);
+    jpegc_session_unlock();
     if (*out_len <= 0 || *buffer == NULL)
     {
         LOG_SVC_WARN("JPEG output failed :%d", *out_len);
@@ -3196,10 +3201,12 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
 
     // 9.5 Configure JPEG encoder (same as device_service_camera_capture:
     //     keep the allocating SET_ENC_PARAM after every step that can fail)
+    jpegc_session_lock();
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_GET_ENC_PARAM,
                        (uint8_t *)&jpeg_param, sizeof(jpegc_params_t));
     if (ret != 0)
     {
+        jpegc_session_unlock();
         result = AICAM_ERROR_IO;
         goto cleanup;
     }
@@ -3212,6 +3219,7 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
                        (uint8_t *)&jpeg_param, sizeof(jpegc_params_t));
     if (ret != 0)
     {
+        jpegc_session_unlock();
         result = AICAM_ERROR_IO;
         goto cleanup;
     }
@@ -3220,6 +3228,7 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_INPUT_ENC_BUFFER, fb, fb_len);
     if (ret != 0)
     {
+        jpegc_session_unlock();
         LOG_SVC_WARN("[FAST] JPEG encode failed: %d", ret);
         result = AICAM_ERROR_INVALID_PARAM;
         goto cleanup;
@@ -3227,6 +3236,7 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
 
     *out_len = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_OUTPUT_ENC_BUFFER, 
                             (unsigned char *)buffer, 0);
+    jpegc_session_unlock();
     if (*out_len <= 0 || *buffer == NULL)
     {
         LOG_SVC_WARN("[FAST] JPEG output failed: %d", *out_len);
