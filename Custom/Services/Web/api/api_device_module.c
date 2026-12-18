@@ -879,6 +879,8 @@ aicam_result_t device_image_config_handler(http_handler_context_t *ctx) {
         }
 
         if (need_restart_pipeline) {
+            // Guard against Video Hub / preview auto-restarting pipeline mid-reconfig
+            ai_pipeline_reconfig_enter();
             // Stop pipeline before applying camera-related changes
             ai_pipeline_stop();
         }
@@ -896,6 +898,7 @@ aicam_result_t device_image_config_handler(http_handler_context_t *ctx) {
         if (need_restart_pipeline) {
             // Restart pipeline only when necessary
             ai_pipeline_start();
+            ai_pipeline_reconfig_exit();
         }
         
         // Create success response

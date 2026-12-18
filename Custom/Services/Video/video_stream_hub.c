@@ -9,6 +9,7 @@
 #include "cmsis_os2.h"
 #include "Hal/mem.h"
 #include "Services/AI/ai_service.h"
+#include "Services/OTA/ota_service.h"
 #include <string.h>
 
 /* ==================== Subscriber Structure ==================== */
@@ -208,9 +209,6 @@ video_hub_subscriber_id_t video_hub_subscribe(
         return VIDEO_HUB_INVALID_SUBSCRIBER_ID;
     }
     
-    // Check if need to start pipeline (first subscriber)
-    aicam_bool_t need_start_pipeline = (g_hub.subscriber_count == 0);
-    
     slot->id = g_hub.next_id++;
     slot->type = type;
     slot->frame_callback = frame_callback;
@@ -221,6 +219,7 @@ video_hub_subscriber_id_t video_hub_subscribe(
 
     g_hub.subscriber_count++;
     video_hub_subscriber_id_t id = slot->id;
+    uint32_t total_subscribers = g_hub.subscriber_count;
     
     // Send cached SPS/PPS to new subscriber
     if (g_hub.sps_pps_valid && sps_pps_callback) {
@@ -236,14 +235,21 @@ video_hub_subscriber_id_t video_hub_subscribe(
     
     osMutexRelease(g_hub.mutex);
     
-    // First subscriber: auto-start AI pipeline
-    if (need_start_pipeline && !ai_pipeline_is_running()) {
-        LOG_SVC_INFO("Hub: first subscriber, starting AI pipeline");
+    /* Ensure AI pipeline is started whenever it is stopped (not only on the
+     * 0 -> 1 subscriber transition): an external stop (e.g. interrupted OTA)
+     * can leave background subscribers registered while the pipeline is down.
+     * Skip while an OTA upload or pipeline reconfiguration is actively running
+     * so we never race their temporary stop/restart. */
+    if (!ai_pipeline_is_running() &&
+        !ota_is_upload_in_progress() &&
+        !ai_pipeline_is_reconfiguring()) {
+        LOG_SVC_INFO("Hub: starting stopped AI pipeline (subscriber %ld, total=%lu)",
+                     (long)id, (unsigned long)total_subscribers);
         ai_pipeline_start();
     }
     
     LOG_SVC_INFO("Hub: subscriber %ld added (type=%d, total=%lu)",
-                 (long)id, type, (unsigned long)g_hub.subscriber_count);
+                 (long)id, type, (unsigned long)total_subscribers);
     return id;
 }
 

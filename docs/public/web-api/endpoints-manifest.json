@@ -112,7 +112,7 @@
     },
     "device": {
       "source": "Custom/Services/Web/api/api_device_module.c",
-      "source_sha256": "1a59f848ba1252dd",
+      "source_sha256": "996fa6186917b73f",
       "routes": [
         {
           "method": "GET",
@@ -970,7 +970,7 @@
     },
     "ota": {
       "source": "Custom/Services/Web/api/api_ota_module.c",
-      "source_sha256": "8a97bdaab6de8c61",
+      "source_sha256": "add3a578887f518b",
       "routes": [
         {
           "method": "POST",
@@ -1018,7 +1018,7 @@
     },
     "preview": {
       "source": "Custom/Services/Web/api/api_preview_module.c",
-      "source_sha256": "688703e541c6fa4a",
+      "source_sha256": "5673ef0ce920ac94",
       "routes": [
         {
           "method": "GET",

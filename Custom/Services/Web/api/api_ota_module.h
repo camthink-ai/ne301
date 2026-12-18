@@ -99,12 +99,6 @@ aicam_bool_t ota_check_timeout(void);
  */
 void ota_reset_upload_state(void);
 
-/**
- * @brief Check if OTA upload is in progress
- * @return AICAM_TRUE if OTA upload is in progress, AICAM_FALSE otherwise
- */
-aicam_bool_t ota_is_upload_in_progress(void);
-
 #ifdef __cplusplus
 }
 #endif

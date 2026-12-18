@@ -34,7 +34,7 @@
 #include "webhook_service.h"
 #include "upload_coordinator.h"
 #include "wake_scheduler.h"
-#include "api_ota_module.h"
+#include "ota_service.h"
 #include "Services/Video/video_stream_hub.h"
  
  /* ==================== System Controller Implementation ==================== */
@@ -1821,9 +1821,11 @@ static void pir_value_change_callback(uint32_t pir_value)
     aicam_bool_t should_trigger = AICAM_FALSE;
 
     if (controller->work_config.pir_trigger.device_type != AICAM_PIR_DEVICE_IO) {
-        /* PIR chip mode: the conditioning IC already decided "motion" - every
-         * INT pulse is a trigger, trigger_type does not apply. */
-        should_trigger = AICAM_TRUE;
+        /* PIR chip mode: the conditioning IC drives a high INT pulse on motion,
+         * so U0 reports both edges (1 then 0) for a single motion event. Only
+         * trigger on the rising edge (1), matching PWR_WAKEUP_FLAG_PIR_RISING
+         * in sleep mode and avoiding duplicate back-to-back triggers. */
+        should_trigger = (pir_value == 1);
     } else {
         switch (trigger_type) {
         case AICAM_TRIGGER_TYPE_RISING:
@@ -1853,6 +1855,10 @@ static void pir_value_change_callback(uint32_t pir_value)
     }
     
     if (should_trigger) {
+        if (system_service_capture_in_progress()) {
+            LOG_SVC_INFO("PIR runtime trigger ignored: capture already in progress");
+            return;
+        }
         LOG_SVC_INFO("PIR runtime trigger detected (value: %u, trigger_type: %d) - triggering capture (no sleep)", 
                      pir_value, trigger_type);
         
@@ -2596,22 +2602,35 @@ static aicam_result_t prepare_for_sleep(void)
     g_system_service_ctx.timer_trigger_configured = false;
     g_system_service_ctx.timer_trigger_active = false;
     
-    // Initialize PIR sensor if PIR trigger is enabled
+    // Initialize PIR sensor if PIR trigger is enabled.
+    // On a low-power one-shot capture wake (RTC/PIR/Button-short/IO), the wake
+    // path already performs the single capture and re-applies PIR config right
+    // before sleep (prepare_for_sleep). Arming the runtime PIR callback here
+    // would fire concurrently with the in-flight wakeup capture (returning
+    // AICAM_ERROR_BUSY/-6) and could invoke a second capture against a freed
+    // quick_snapshot buffer.
     if (g_system_service_ctx.controller->work_config.pir_trigger.enable) {
-        result = configure_pir_sensor(g_system_service_ctx.controller);
-        if (result != AICAM_OK) {
-            LOG_SVC_WARN("Failed to initialize PIR sensor on startup: %d", result);
-            /* PIR chip write failed: leave runtime callback unarmed. IO mode
-             * returns OK without a chip write, so it still arms below. */
+        aicam_bool_t low_power_one_shot_wake =
+            (g_system_service_ctx.controller->power_config.current_mode == POWER_MODE_LOW_POWER) &&
+            system_service_requires_time_optimized_mode(system_service_get_wakeup_source_type());
+        if (low_power_one_shot_wake) {
+            LOG_SVC_INFO("Skipping runtime PIR callback arming on low-power one-shot wake");
         } else {
-            LOG_SVC_INFO("PIR sensor initialized on startup");
-
-            // Register PIR value change callback for runtime trigger
-            result = register_pir_runtime_callback(g_system_service_ctx.controller);
+            result = configure_pir_sensor(g_system_service_ctx.controller);
             if (result != AICAM_OK) {
-                LOG_SVC_WARN("Failed to register PIR runtime callback: %d", result);
+                LOG_SVC_WARN("Failed to initialize PIR sensor on startup: %d", result);
+                /* PIR chip write failed: leave runtime callback unarmed. IO mode
+                 * returns OK without a chip write, so it still arms below. */
             } else {
-                LOG_SVC_INFO("PIR runtime callback registered");
+                LOG_SVC_INFO("PIR sensor initialized on startup");
+
+                // Register PIR value change callback for runtime trigger
+                result = register_pir_runtime_callback(g_system_service_ctx.controller);
+                if (result != AICAM_OK) {
+                    LOG_SVC_WARN("Failed to register PIR runtime callback: %d", result);
+                } else {
+                    LOG_SVC_INFO("PIR runtime callback registered");
+                }
             }
         }
     }

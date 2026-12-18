@@ -516,6 +516,18 @@ int ota_upgrade_from_memory(int fw_type, const void *firmware_data, size_t firmw
  */
 int ota_dump_firmware_to_memory(int fw_type, int slot_idx, void *buffer, size_t buffer_size, size_t *actual_size);
 
+/**
+ * @brief Check if an OTA upload session is currently in progress
+ * @return AICAM_TRUE if OTA upload is active, AICAM_FALSE otherwise
+ */
+aicam_bool_t ota_is_upload_in_progress(void);
+
+/**
+ * @brief Set the global OTA upload in-progress state (called by OTA transport handlers)
+ * @param in_progress AICAM_TRUE while an OTA upload session is active
+ */
+void ota_set_upload_in_progress(aicam_bool_t in_progress);
+
 #ifdef __cplusplus
 }
 #endif
