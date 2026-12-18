@@ -23,9 +23,15 @@ typedef struct {
 static osMessageQueueId_t value_change_event_queue = NULL;
 
 #define U9_MAX_RECV_LEN    256
+#define U9_RX_RING_SIZE    1024U   /* power of 2; SPSC lock-free ring (UART9 ISR -> ms_bd_Task) */
 // static uint8_t u9_rx_res = 0;
 static uint8_t u9_rx_buf[U9_MAX_RECV_LEN] = {0};
-static HAL_StatusTypeDef u9_rx_state = HAL_OK;
+static uint8_t u9_rx_ring[U9_RX_RING_SIZE] = {0};
+static volatile uint32_t u9_rx_head = 0;
+static volatile uint32_t u9_rx_tail = 0;
+static volatile uint32_t u9_rx_overflow = 0;
+static uint8_t u9_drain_buf[U9_MAX_RECV_LEN] = {0};
+static volatile HAL_StatusTypeDef u9_rx_state = HAL_OK;
 static ms_bridging_handler_t *u0_handler = NULL;
 static osMutexId_t u0_tx_mutex = NULL;
 static uint8_t ms_bd_thread_stack[1024 * 4] ALIGN_32 IN_PSRAM;
@@ -50,13 +56,39 @@ static const osThreadAttr_t ms_bd_task_attributes = {
 
 void HAL_UART9_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) 
 {
-    ms_bridging_recv(u0_handler, u9_rx_buf, Size);
+    (void)huart;
+    if (Size > U9_MAX_RECV_LEN) {
+        Size = U9_MAX_RECV_LEN;
+    }
+
+    /* Defer frame parsing (and MS_BR_MALLOC/MS_BR_FREE) out of ISR context:
+     * hal_mem_* uses an RTOS mutex which returns osErrorISR without locking in
+     * IRQ mode, causing lock-free slab re-entrancy and PSRAM heap corruption. */
+    uint32_t head = u9_rx_head;
+    uint32_t tail = u9_rx_tail;
+    for (uint16_t i = 0; i < Size; i++) {
+        uint32_t next = (head + 1U) & (U9_RX_RING_SIZE - 1U);
+        if (next == tail) {
+            u9_rx_overflow++;
+            break;
+        }
+        u9_rx_ring[head] = u9_rx_buf[i];
+        head = next;
+    }
+    __DMB();
+    u9_rx_head = head;
+
     u9_rx_state = HAL_UARTEx_ReceiveToIdle_IT(&huart9, u9_rx_buf, U9_MAX_RECV_LEN);
+    ms_bridging_wakeup(u0_handler);
 }
 
 void HAL_UART9_ErrorCallback(UART_HandleTypeDef *huart)
 {
+    (void)huart;
     u9_rx_state = HAL_UARTEx_ReceiveToIdle_IT(&huart9, u9_rx_buf, U9_MAX_RECV_LEN);
+    if (u9_rx_state != HAL_OK) {
+        ms_bridging_wakeup(u0_handler);
+    }
 }
 
 int u0_module_send_func(uint8_t *buf, uint16_t len, uint32_t timeout_ms)
@@ -134,14 +166,45 @@ void u0_module_notify_cb(void *handler, ms_bridging_frame_t *frame)
     }
 }
 
+static void u0_module_drain_rx_ring(void)
+{
+    for (;;) {
+        uint32_t head = u9_rx_head;
+        __DMB();
+        uint32_t tail = u9_rx_tail;
+        if (head == tail) {
+            break;
+        }
+
+        uint32_t count = 0;
+        while (tail != head && count < sizeof(u9_drain_buf)) {
+            u9_drain_buf[count++] = u9_rx_ring[tail];
+            tail = (tail + 1U) & (U9_RX_RING_SIZE - 1U);
+        }
+        __DMB();
+        u9_rx_tail = tail;
+
+        ms_bridging_recv(u0_handler, u9_drain_buf, (uint16_t)count);
+    }
+}
+
 void ms_bridging_polling_task(void *argument) 
 {
+    (void)argument;
+    uint32_t last_overflow = 0;
     for (;;) {
         if (u9_rx_state != HAL_OK) {
             LOG_SIMPLE("u0 rx state: %d, error: %lx", u9_rx_state, huart9.ErrorCode);
             HAL_UART_AbortReceive_IT(&huart9);
             u9_rx_state = HAL_UARTEx_ReceiveToIdle_IT(&huart9, u9_rx_buf, U9_MAX_RECV_LEN);
         }
+        uint32_t ovf = u9_rx_overflow;
+        if (ovf != last_overflow) {
+            LOG_DRV_WARN("u0 rx ring overflow: +%lu (total=%lu)",
+                         (unsigned long)(ovf - last_overflow), (unsigned long)ovf);
+            last_overflow = ovf;
+        }
+        u0_module_drain_rx_ring();
         ms_bridging_polling(u0_handler);
     }
 }
@@ -747,6 +810,9 @@ void u0_module_register(void)
         u0_tx_mutex = NULL;
         return;
     }
+    u9_rx_head = 0;
+    u9_rx_tail = 0;
+    u9_rx_overflow = 0;
     MX_UART9_Init();
     // HAL_UART_Receive_IT(&huart9, &u9_rx_res, 1);
     u9_rx_state = HAL_UARTEx_ReceiveToIdle_IT(&huart9, u9_rx_buf, U9_MAX_RECV_LEN);

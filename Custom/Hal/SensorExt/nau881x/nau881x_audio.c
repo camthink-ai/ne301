@@ -35,6 +35,7 @@ static osSemaphoreId_t s_rx_sem = NULL;
 static volatile bool s_play_busy         = false;
 static volatile bool s_play_stop_request = false;
 static volatile bool s_record_busy       = false;
+static volatile uint32_t s_last_i2s_err  = 0;
 static bool         s_i2s_tx_session     = false;  /* I2S inited for TX, skip DeInit/Init between play chunks */
 static bool         s_i2s_rx_session     = false;  /* I2S inited for RX, skip DeInit/Init between record chunks */
 
@@ -63,8 +64,8 @@ void HAL_I2S_RxCpltCallback(I2S_HandleTypeDef *hi2s)
 void HAL_I2S_ErrorCallback(I2S_HandleTypeDef *hi2s)
 {
     if (hi2s->Instance != SPI6) return;
-    LOG_DRV_ERROR("nau881x_audio: I2S error 0x%08lX state=%d\r\n",
-                  hi2s->ErrorCode, (int)hi2s->State);
+    /* ISR context: avoid LOG_DRV_ERROR() (acquires log mutex & formats to static buffers). */
+    s_last_i2s_err = hi2s->ErrorCode;
     s_play_busy   = false;
     s_record_busy = false;
     if (s_tx_sem != NULL) osSemaphoreRelease(s_tx_sem);
@@ -171,6 +172,7 @@ int nau881x_audio_play_start(const int16_t *buf, uint32_t samples, int8_t vol_db
     }
 
     osSemaphoreAcquire(s_tx_sem, 0);
+    s_last_i2s_err = 0;
     s_play_busy = true;
 
     /* Flush D-Cache so DMA reads the data CPU just wrote to the TX buffer.
@@ -199,7 +201,15 @@ int nau881x_audio_play_wait(uint32_t timeout_ms)
     /* Always try to acquire the semaphore: TxCplt may have already fired
      * (e.g. for very short buffers) and released it before we get here. */
     osStatus_t s = osSemaphoreAcquire(s_tx_sem, timeout_ms);
-    if (s == osOK) return NAU881X_AUDIO_OK;
+    if (s == osOK) {
+        uint32_t err = s_last_i2s_err;
+        if (err != 0U) {
+            s_last_i2s_err = 0U;
+            LOG_DRV_ERROR("nau881x_audio: I2S TX DMA error 0x%08lx\r\n", (unsigned long)err);
+            return NAU881X_AUDIO_ERR_HAL;
+        }
+        return NAU881X_AUDIO_OK;
+    }
     return NAU881X_AUDIO_ERR_TIMEOUT;
 }
 
@@ -273,6 +283,7 @@ int nau881x_audio_record_start(int16_t *buf, uint32_t samples, uint8_t pga_gain)
     }
 
     osSemaphoreAcquire(s_rx_sem, 0);
+    s_last_i2s_err  = 0;
     s_record_busy   = true;
     s_rx_buf        = buf;
     s_rx_buf_bytes  = samples * sizeof(int16_t);
@@ -306,7 +317,15 @@ int nau881x_audio_record_wait(uint32_t timeout_ms)
                                      (int32_t)(s_rx_buf_bytes + 32U));
     }
 
-    if (s == osOK) return NAU881X_AUDIO_OK;
+    if (s == osOK) {
+        uint32_t err = s_last_i2s_err;
+        if (err != 0U) {
+            s_last_i2s_err = 0U;
+            LOG_DRV_ERROR("nau881x_audio: I2S RX DMA error 0x%08lx\r\n", (unsigned long)err);
+            return NAU881X_AUDIO_ERR_HAL;
+        }
+        return NAU881X_AUDIO_OK;
+    }
     return NAU881X_AUDIO_ERR_TIMEOUT;
 }
 

@@ -1692,17 +1692,15 @@ lwip_netconn_do_writemore(struct netconn *conn  WRITE_DELAYED_PARAM)
       if (available < len) {
         /* don't try to write more than sendbuf */
         len = available;
-        // LWIP_DEBUGF(LWIP_DBG_OFF, ("available=%d, dontblock=%d, conn->current_msg->msg.w.offset=%d\n", available, dontblock, conn->current_msg->msg.w.offset));
-        if (!dontblock) apiflags |= TCP_WRITE_FLAG_MORE;
-        // if (dontblock) {
-        //   if (!len) {
-        //     /* set error according to partial write or not */
-        //     err = (conn->current_msg->msg.w.offset == 0) ? ERR_WOULDBLOCK : ERR_OK;
-        //     goto err_mem;
-        //   }
-        // } else {
-        //   apiflags |= TCP_WRITE_FLAG_MORE;
-        // }
+        if (dontblock) {
+          if (!len) {
+            /* set error according to partial write or not */
+            err = (conn->current_msg->msg.w.offset == 0) ? ERR_WOULDBLOCK : ERR_OK;
+            goto err_mem;
+          }
+        } else {
+          apiflags |= TCP_WRITE_FLAG_MORE;
+        }
       }
       LWIP_ASSERT("lwip_netconn_do_writemore: invalid length!",
                   ((conn->current_msg->msg.w.vector_off + len) <= conn->current_msg->msg.w.vector->len));
@@ -1716,12 +1714,6 @@ lwip_netconn_do_writemore(struct netconn *conn  WRITE_DELAYED_PARAM)
         apiflags |= TCP_WRITE_FLAG_MORE;
       } else {
         write_more = 0;
-      }
-      // LWIP_DEBUGF(LWIP_DBG_OFF, ("len=%d\n", len));
-      if (!len) {
-        /* set error according to partial write or not */
-        err = (conn->current_msg->msg.w.offset == 0) ? ERR_WOULDBLOCK : ERR_OK;
-        goto err_mem;
       }
       err = tcp_write(conn->pcb.tcp, dataptr, len, apiflags);
       if (err == ERR_OK) {

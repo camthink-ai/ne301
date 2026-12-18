@@ -3973,7 +3973,18 @@ lwip_fcntl(int s, int cmd, int val)
       val &= ~(O_RDONLY | O_WRONLY | O_RDWR);
       if ((val & ~O_NONBLOCK) == 0) {
         /* only O_NONBLOCK, all other bits are zero */
+#if LWIP_TCPIP_CORE_LOCKING
+        LOCK_TCPIP_CORE();
         netconn_set_nonblocking(sock->conn, val & O_NONBLOCK);
+        UNLOCK_TCPIP_CORE();
+#else
+        {
+          SYS_ARCH_DECL_PROTECT(setfl_lev);
+          SYS_ARCH_PROTECT(setfl_lev);
+          netconn_set_nonblocking(sock->conn, val & O_NONBLOCK);
+          SYS_ARCH_UNPROTECT(setfl_lev);
+        }
+#endif
         ret = 0;
         set_errno(0);
       } else {

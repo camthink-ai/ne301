@@ -289,10 +289,15 @@ static void udhcp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
 
 static void udhcp_start(void)
 {
-    if (g_udhcp_pcb != NULL) return;
+    LOCK_TCPIP_CORE();
+    if (g_udhcp_pcb != NULL) {
+        UNLOCK_TCPIP_CORE();
+        return;
+    }
 
     g_udhcp_pcb = udp_new();
     if (g_udhcp_pcb == NULL) {
+        UNLOCK_TCPIP_CORE();
         printf("[USB-DEV] mini-dhcps: udp_new failed\r\n");
         return;
     }
@@ -309,12 +314,14 @@ static void udhcp_start(void)
      * only USB clients, the AP dhcpserver only hotspot clients. */
     g_udhcp_pcb->netif_idx = (u8_t)(rndis_dev_netif.num + 1);
     if (udp_bind(g_udhcp_pcb, &rndis_dev_netif.ip_addr, UDHCP_SERVER_PORT) != ERR_OK) {
-        printf("[USB-DEV] mini-dhcps: bind failed\r\n");
         udp_remove(g_udhcp_pcb);
         g_udhcp_pcb = NULL;
+        UNLOCK_TCPIP_CORE();
+        printf("[USB-DEV] mini-dhcps: bind failed\r\n");
         return;
     }
     udp_recv(g_udhcp_pcb, udhcp_recv, NULL);
+    UNLOCK_TCPIP_CORE();
     {
         /* ip4addr_ntoa returns ONE shared static buffer — three calls in a
          * single printf would print the same (last) string three times. */
@@ -328,11 +335,13 @@ static void udhcp_start(void)
 
 static void udhcp_stop(void)
 {
+    LOCK_TCPIP_CORE();
     if (g_udhcp_pcb != NULL) {
         udp_disconnect(g_udhcp_pcb);
         udp_remove(g_udhcp_pcb);
         g_udhcp_pcb = NULL;
     }
+    UNLOCK_TCPIP_CORE();
 }
 
 /* Runtime function-set selector: 1 = RNDIS NIC + CDC console (config-mode

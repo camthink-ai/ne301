@@ -55,11 +55,6 @@ static int ms_bridging_wait_for_ack(ms_bridging_handler_t *handler, ms_bridging_
 
     start_tick = MS_BR_GET_TICK_MS();
     do {
-    #if defined(MS_BR_SEM_CREATE) && defined(MS_BR_SEM_DELETE) && defined(MS_BR_SEM_WAIT) && defined(MS_BR_SEM_POST)
-        MS_BR_SEM_WAIT(handler->ack_sem, MS_BR_WAIT_ACK_DELAY_MS);
-    #else
-        MS_BR_DELAY_MS(MS_BR_WAIT_ACK_DELAY_MS);
-    #endif
         if (handler->is_ready == 0) return MS_BR_ERR_INVALID_STATE;
         for (i = 0; i < MS_BR_FRAME_BUF_NUM; i++) {
             if (handler->ack_frame[i].is_valid == 1) {
@@ -71,8 +66,25 @@ static int ms_bridging_wait_for_ack(ms_bridging_handler_t *handler, ms_bridging_
                 }
             }
         }
+    #if defined(MS_BR_SEM_CREATE) && defined(MS_BR_SEM_DELETE) && defined(MS_BR_SEM_WAIT) && defined(MS_BR_SEM_POST)
+        MS_BR_SEM_WAIT(handler->ack_sem, MS_BR_WAIT_ACK_DELAY_MS);
+    #else
+        MS_BR_DELAY_MS(MS_BR_WAIT_ACK_DELAY_MS);
+    #endif
         now_tick = MS_BR_GET_TICK_MS();
     } while (MS_BR_TICK_DIFF_MS(start_tick, now_tick) < MS_BR_WAIT_ACK_TIMEOUT_MS);
+
+    /* Final scan in case the ACK landed just as the timeout expired */
+    for (i = 0; i < MS_BR_FRAME_BUF_NUM; i++) {
+        if (handler->ack_frame[i].is_valid == 1) {
+            if (handler->ack_frame[i].header.id == frame_id && handler->ack_frame[i].header.cmd == frame_cmd && handler->ack_frame[i].header.type == frame_type) {
+                memcpy(ack_frame, &handler->ack_frame[i], sizeof(ms_bridging_frame_t));
+                handler->ack_frame[i].data = NULL;
+                handler->ack_frame[i].is_valid = 0;
+                return MS_BR_OK;
+            }
+        }
+    }
     
     return MS_BR_ERR_TIMEOUT;
 }
@@ -85,8 +97,16 @@ static int ms_bridging_add_ack_frame(ms_bridging_handler_t *handler, ms_bridging
     empty_slot = ms_bridging_find_empty_ack_slot(handler);
     if (empty_slot < 0) return MS_BR_ERR_NO_MEM;
 
-    memcpy(&handler->ack_frame[empty_slot], frame, sizeof(ms_bridging_frame_t));
+    /* Stamp received_tick and payload BEFORE publishing is_valid=1 so neither
+     * ms_bridging_polling() nor a concurrent ms_bridging_wait_for_ack() thread
+     * observes a half-written slot or stale timestamp from an earlier frame. */
+    handler->ack_frame[empty_slot].is_valid = 0;
     handler->ack_frame_received_tick[empty_slot] = MS_BR_GET_TICK_MS();
+    handler->ack_frame[empty_slot].header   = frame->header;
+    handler->ack_frame[empty_slot].data     = frame->data;
+    handler->ack_frame[empty_slot].data_crc = frame->data_crc;
+    __sync_synchronize();
+    handler->ack_frame[empty_slot].is_valid = 1;
     frame->data = NULL;
 
 #if defined(MS_BR_SEM_CREATE) && defined(MS_BR_SEM_DELETE) && defined(MS_BR_SEM_WAIT) && defined(MS_BR_SEM_POST)
@@ -309,6 +329,16 @@ ms_bridging_recv_err:
     handler->input_frame.is_valid = 0;
 }
 
+void ms_bridging_wakeup(ms_bridging_handler_t *handler)
+{
+    if (handler == NULL || handler->is_ready == 0) return;
+#if defined(MS_BR_SEM_CREATE) && defined(MS_BR_SEM_DELETE) && defined(MS_BR_SEM_WAIT) && defined(MS_BR_SEM_POST)
+    if (handler->notify_sem != NULL) {
+        MS_BR_SEM_POST(handler->notify_sem);
+    }
+#endif
+}
+
 void ms_bridging_polling(ms_bridging_handler_t *handler)
 {
     int i = 0;
@@ -360,6 +390,10 @@ int ms_bridging_request(ms_bridging_handler_t *handler, ms_bridging_frame_cmd_t 
     do {
         if (handler->is_ready == 0) return MS_BR_ERR_INVALID_STATE;
 
+    #if defined(MS_BR_SEM_CREATE) && defined(MS_BR_SEM_DELETE) && defined(MS_BR_SEM_WAIT) && defined(MS_BR_SEM_POST)
+        /* Drain stale semaphore token from any prior unmatched/late ACK */
+        (void)MS_BR_SEM_WAIT(handler->ack_sem, 0);
+    #endif
         ret = ms_bridging_send_frame(handler, &frame);
         if (ret != MS_BR_OK) return ret;
 
@@ -409,6 +443,10 @@ int ms_bridging_send_event(ms_bridging_handler_t *handler, ms_bridging_frame_cmd
     do {
         if (handler->is_ready == 0) return MS_BR_ERR_INVALID_STATE;
 
+    #if defined(MS_BR_SEM_CREATE) && defined(MS_BR_SEM_DELETE) && defined(MS_BR_SEM_WAIT) && defined(MS_BR_SEM_POST)
+        /* Drain stale semaphore token from any prior unmatched/late ACK */
+        (void)MS_BR_SEM_WAIT(handler->ack_sem, 0);
+    #endif
         ret = ms_bridging_send_frame(handler, &frame);
         if (ret != MS_BR_OK) return ret;
 

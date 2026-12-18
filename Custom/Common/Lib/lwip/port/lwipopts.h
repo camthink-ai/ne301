@@ -352,7 +352,7 @@ extern unsigned int lwip_port_rand(void);
 #define DEFAULT_UDP_RECVMBOX_SIZE      256
 #define DEFAULT_RAW_RECVMBOX_SIZE      8
 #define DEFAULT_THREAD_STACKSIZE       512
-#define TCPIP_THREAD_STACKSIZE         1024
+#define TCPIP_THREAD_STACKSIZE         2048
 #define TCPIP_THREAD_PRIO              58
 
 /* 4th slot is free for a user-added server (web API; keep in sync with

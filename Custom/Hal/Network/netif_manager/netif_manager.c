@@ -93,6 +93,7 @@ int nm_sntp_apply_config(const char servers[][NM_SNTP_SERVER_NAME_MAX_LEN], uint
 
     /* sntp_stop() is idempotent (safe when not running). Server names survive
      * a stop inside lwIP, so unused slots must be cleared explicitly. */
+    LOCK_TCPIP_CORE();
     sntp_stop();
     if (enable) {
         for (int i = 0; i < SNTP_MAX_SERVERS; i++) {
@@ -104,6 +105,7 @@ int nm_sntp_apply_config(const char servers[][NM_SNTP_SERVER_NAME_MAX_LEN], uint
         }
         sntp_init();
     }
+    UNLOCK_TCPIP_CORE();
 
     LOG_DRV_INFO("SNTP %s, %u server(s)", enable ? "started" : "stopped", count);
     return 0;
@@ -1088,7 +1090,9 @@ void netif_manager_change_nat_route(void)
         ap_nat_sta_entry.dest_net.addr = sta->ip_addr.addr;
         ap_nat_sta_entry.dest_netmask.addr = sta->netmask.addr;
         ap_nat_sta_entry.out_if = sta;
+        LOCK_TCPIP_CORE();
         ret = ip4_nat_add(&ap_nat_sta_entry);
+        UNLOCK_TCPIP_CORE();
         if (ret == ERR_OK) {
             ap_nat_sta_is_add = 1;
             LOG_DRV_INFO("Nat add: AP <-> STA");
@@ -1096,7 +1100,9 @@ void netif_manager_change_nat_route(void)
             LOG_DRV_ERROR("Nat add fail: AP <-> STA, ret: %d", ret);
         }
     } else if (ap_nat_sta_is_add) {
+        LOCK_TCPIP_CORE();
         ip4_nat_remove(&ap_nat_sta_entry);
+        UNLOCK_TCPIP_CORE();
         ap_nat_sta_is_add = 0;
         LOG_DRV_INFO("Nat remove: AP <-> STA");
     }
@@ -1110,7 +1116,9 @@ void netif_manager_change_nat_route(void)
         ap_nat_wn_entry.dest_net.addr = eth->ip_addr.addr;
         ap_nat_wn_entry.dest_netmask.addr = eth->netmask.addr;
         ap_nat_wn_entry.out_if = eth;
+        LOCK_TCPIP_CORE();
         ret = ip4_nat_add(&ap_nat_wn_entry);
+        UNLOCK_TCPIP_CORE();
         if (ret == ERR_OK) {
             ap_nat_wn_is_add = 1;
             LOG_DRV_INFO("Nat add: AP <-> WN");
@@ -1118,7 +1126,9 @@ void netif_manager_change_nat_route(void)
             LOG_DRV_ERROR("Nat add fail: AP <-> WN, ret: %d", ret);
         }
     } else if (ap_nat_wn_is_add) {
+        LOCK_TCPIP_CORE();
         ip4_nat_remove(&ap_nat_wn_entry);
+        UNLOCK_TCPIP_CORE();
         ap_nat_wn_is_add = 0;
         LOG_DRV_INFO("Nat remove: AP <-> WN");
     }
@@ -1288,8 +1298,10 @@ void netif_manager_init(void)
 #endif
     
     // 6. Set DNS servers
+    LOCK_TCPIP_CORE();
     dns_setserver(0, &default_dns_server[0]);
     dns_setserver(1, &default_dns_server[1]);
+    UNLOCK_TCPIP_CORE();
     
     // 7. Start SNTP from the persisted configuration (switch + server list)
     sntp_apply_persisted_config();
@@ -1738,9 +1750,11 @@ static int nm_is_uplink_netif(const char *if_name)
 ///          DNS on connect: DHCP re-learns it, PoE re-applies user config.
 static void nm_reset_dns_servers(void)
 {
+    LOCK_TCPIP_CORE();
     for (int i = 0; i < DNS_MAX_SERVERS; i++) {
         dns_setserver(i, &boot_dns_server[i]);
     }
+    UNLOCK_TCPIP_CORE();
     LOG_DRV_INFO("DNS reset to boot defaults: %s, %s",
                  ipaddr_ntoa(&boot_dns_server[0]), ipaddr_ntoa(&boot_dns_server[1]));
 }
@@ -1842,7 +1856,9 @@ int nm_ctrl_set_dns_server(int idx, uint8_t *dns_server)
 
     IP4_ADDR(&default_dns_server[idx], dns_server[0], dns_server[1], dns_server[2], dns_server[3]);
     LOG_DRV_INFO("Set DNS Server[%d]: %s", idx, ipaddr_ntoa(&default_dns_server[idx]));
+    LOCK_TCPIP_CORE();
     dns_setserver(idx, &default_dns_server[idx]);
+    UNLOCK_TCPIP_CORE();
     return AICAM_OK;
 }
 
