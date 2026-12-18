@@ -333,8 +333,12 @@ static int key_init(void *priv)
     key->handle = (uint32_t)&f_key;
     key->mtx_id = osMutexNew(NULL);
     key->type = MISC_TYPE_BUTTON;
-    key_processId = osThreadNew(keyProcess, key, &keyTask_attributes);
     key->is_init = true;
+    key_processId = osThreadNew(keyProcess, key, &keyTask_attributes);
+    if (key_processId == NULL) {
+        key->is_init = false;
+        return -1;
+    }
     return 0;
 }
 

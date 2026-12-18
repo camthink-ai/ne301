@@ -47,6 +47,7 @@
  static uint8_t web_server_stack[WEB_SERVER_STACK_SIZE] ALIGN_32 IN_PSRAM;
  static uint8_t web_server_ap_sleep_timer_stack[WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE] ALIGN_32 IN_PSRAM;
  static web_server_t g_web_server = {0};
+ static osSemaphoreId_t s_ap_timer_wake_sem = NULL;
 
 
  
@@ -95,10 +96,13 @@ static void web_server_task_function(void* argument)
     g_web_server.listener = mg_http_listen(&g_web_server.mgr, listen_addr, web_server_event_handler, &g_web_server);
     if (!g_web_server.listener) {
         LOG_SVC_ERROR("[WEB_SERVER] Failed to create listening connection");
+        g_web_server.running = AICAM_FALSE;
+        if (s_ap_timer_wake_sem != NULL) {
+            osSemaphoreRelease(s_ap_timer_wake_sem);
+        }
         return;
     }
 
-    g_web_server.running = AICAM_TRUE;
     while (g_web_server.running)
     {
         mg_mgr_poll(&g_web_server.mgr, 10);
@@ -112,7 +116,11 @@ static void web_server_ap_sleep_timer_task_function(void* argument)
     {
         web_server_ap_sleep_timer_check();
         ota_check_timeout(); // check if the OTA upload is timed out
-        osDelay(1000); // 1 second delay
+        if (s_ap_timer_wake_sem != NULL) {
+            (void)osSemaphoreAcquire(s_ap_timer_wake_sem, 1000);
+        } else {
+            osDelay(1000); // 1 second delay
+        }
     }
 }
 
@@ -264,15 +272,26 @@ static void web_conn_forget(struct mg_connection *c)
         buffer_free(config);
     }
 
+    if (s_ap_timer_wake_sem == NULL) {
+        s_ap_timer_wake_sem = osSemaphoreNew(1, 0, NULL);
+    }
+
+    /* Mark running before spawning worker threads so web_server_ap_sleep_timer
+     * cannot observe running == FALSE and exit immediately if scheduled before
+     * mg_http_listen() finishes in web_server_task_function. */
+    g_web_server.running = AICAM_TRUE;
+
     LOG_SVC_INFO("[WEB_SERVER] Starting web server task...\r\n");
     g_web_server.server_thread = osThreadNew(web_server_task_function, NULL, &web_server_task_attributes);
     if (!g_web_server.server_thread) {
+        g_web_server.running = AICAM_FALSE;
         return AICAM_ERROR_SERVICE_INIT;
     }
 
     LOG_SVC_INFO("[WEB_SERVER] Starting AP timer task...\r\n");
     g_web_server.ap_sleep_timer_thread = osThreadNew(web_server_ap_sleep_timer_task_function, NULL, &web_server_ap_sleep_timer_task_attributes);
     if (!g_web_server.ap_sleep_timer_thread) {
+        g_web_server.running = AICAM_FALSE;
         return AICAM_ERROR_SERVICE_INIT;
     }
 
@@ -300,6 +319,9 @@ static void web_conn_forget(struct mg_connection *c)
      }
  
      g_web_server.running = AICAM_FALSE;
+     if (s_ap_timer_wake_sem != NULL) {
+         osSemaphoreRelease(s_ap_timer_wake_sem);
+     }
  
  
      return AICAM_OK;
@@ -1481,6 +1503,9 @@ aicam_result_t web_server_ap_wake_request(void)
 
     g_web_server.last_request_time = get_relative_timestamp();
     g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
+    if (s_ap_timer_wake_sem != NULL) {
+        osSemaphoreRelease(s_ap_timer_wake_sem);
+    }
     return AICAM_OK;
 }
 
@@ -1638,6 +1663,9 @@ aicam_result_t web_server_ap_sleep_timer_update(uint32_t sleep_timeout)
     if (prev_timeout != 0 && sleep_timeout == 0) {
         /* Explicit non-0 -> 0 ("never") transition: wake AP if it was asleep. */
         g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
+        if (s_ap_timer_wake_sem != NULL) {
+            osSemaphoreRelease(s_ap_timer_wake_sem);
+        }
     }
     return AICAM_OK;
 }   
