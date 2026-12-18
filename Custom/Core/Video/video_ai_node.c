@@ -306,6 +306,20 @@ aicam_result_t video_ai_node_unload_model(video_node_t *node) {
     if (!data) {
         return AICAM_ERROR_INVALID_PARAM;
     }
+
+    /* Clear cached NN results before freeing postprocess buffers so no reader
+     * can dereference dangling detection/class-name pointers while unloaded. */
+    if (data->cache_mutex) {
+        osMutexAcquire(data->cache_mutex, osWaitForever);
+    }
+    memset(data->nn_result_cache, 0, sizeof(data->nn_result_cache));
+    data->write_index = 0;
+    data->read_index = 0;
+    data->cache_count = 0;
+    data->cache_initialized = AICAM_FALSE;
+    if (data->cache_mutex) {
+        osMutexRelease(data->cache_mutex);
+    }
     
     int nn_ret = nn_unload_model();
     if (nn_ret == 0) {
