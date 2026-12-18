@@ -105,11 +105,13 @@ void MX_XSPI2_Init(void)
 #else
     hxspi2.Init.MemorySize = HAL_XSPI_SIZE_512MB;
 #endif
-    hxspi2.Init.ChipSelectHighTimeCycle = 1;
+    /* 8 cycles @ 200 MHz = 40 ns: meets tSHSL (Read & Write) for both MX66 and GD55 */
+    hxspi2.Init.ChipSelectHighTimeCycle = 8;
     hxspi2.Init.FreeRunningClock = HAL_XSPI_FREERUNCLK_DISABLE;
     hxspi2.Init.ClockMode = HAL_XSPI_CLOCK_MODE_0;
     hxspi2.Init.WrapSize = HAL_XSPI_WRAP_NOT_SUPPORTED;
-    hxspi2.Init.ClockPrescaler = 1;
+    /* Start at 50 MHz for 1-line SPI detect/config; switched to 200 MHz in OctalDTRModeCfg */
+    hxspi2.Init.ClockPrescaler = XSPI2_CLK_PRESCALER_INIT;
     hxspi2.Init.SampleShifting = HAL_XSPI_SAMPLE_SHIFT_NONE;
     hxspi2.Init.DelayHoldQuarterCycle = HAL_XSPI_DHQC_ENABLE;
     hxspi2.Init.ChipSelectBoundary = HAL_XSPI_BONDARYOF_NONE;
@@ -687,6 +689,50 @@ static void XSPI_SPI_WriteEnable(XSPI_HandleTypeDef *hxspi)
 }
 
 /**
+ * @brief  Wait until XSPI hardware BUSY flag clears (including DLL calibration).
+ */
+static void XSPI_WaitNotBusy(XSPI_HandleTypeDef *hxspi, uint32_t timeout_ms)
+{
+    uint32_t start_tick = HAL_GetTick();
+    while ((hxspi->Instance->SR & XSPI_SR_BUSY) != 0U) {
+        if ((HAL_GetTick() - start_tick) >= timeout_ms) {
+            Error_Handler();
+        }
+    }
+}
+
+/**
+ * @brief  Update DCR1.MTYP on hxspi only (without touching XSPI1/XSPIM).
+ *         Disables CR.EN while idle, matching HAL_XSPI_Init's register sequence.
+ */
+static void XSPI_SetMemoryTypeSafe(XSPI_HandleTypeDef *hxspi, uint32_t mem_type)
+{
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    CLEAR_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    if (HAL_XSPI_SetMemoryType(hxspi, mem_type) != HAL_OK) {
+        Error_Handler();
+    }
+    SET_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+}
+
+/**
+ * @brief  Update DCR2.PRESCALER and wait for STM32N6 XSPI DLL calibration (BUSY=0).
+ */
+static void XSPI_SetClockPrescalerSafe(XSPI_HandleTypeDef *hxspi, uint32_t prescaler)
+{
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    CLEAR_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    if (HAL_XSPI_SetClockPrescaler(hxspi, prescaler) != HAL_OK) {
+        Error_Handler();
+    }
+    /* Writing DCR2.PRESCALER triggers hardware calibration; wait for BUSY=0. */
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    SET_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+}
+
+/**
  * @brief  SPI-mode WRCR2 (MX66) — 0x72, 32-bit address, 1 data byte.
  */
 static void XSPI_MX66_WriteCfg2(XSPI_HandleTypeDef *hxspi, uint32_t addr, uint8_t value)
@@ -718,10 +764,106 @@ static void XSPI_MX66_WriteCfg2(XSPI_HandleTypeDef *hxspi, uint32_t addr, uint8_
 }
 
 /**
-* @brief  Configure the memory in Octal DTR mode.
-*         After the IO-mode register write the chip leaves SPI; do not SPI-poll.
-*         Settle (tW2V / volatile overwrite), switch host MemoryType if needed,
-*         then poll WIP=0 with the OPI RDSR sequence.
+ * @brief  OPI DTR RDCR2 (MX66) — 0x718E, 32-bit address, 5 dummy, 2 bytes DTR+DQS.
+ */
+static uint8_t XSPI_MX66_ReadCfg2OPI(XSPI_HandleTypeDef *hxspi, uint32_t addr)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+    uint8_t reg[2] = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_8_LINES;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_16_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_ENABLE;
+    sCommand.Instruction        = MX66_OCTAL_READ_CFG_REG_2_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_8_LINES;
+    sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
+    sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_ENABLE;
+    sCommand.Address            = addr;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
+    sCommand.DataLength         = 2;
+    sCommand.DummyCycles        = MX66_DUMMY_CLOCK_CYCLES_READ_OCTAL;
+    sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Receive(hxspi, reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    return reg[0];
+}
+
+/**
+ * @brief  SPI-mode WVCR (GD55) — 0x81, 24-bit address (default ADS=0), 1 data byte.
+ */
+static void XSPI_GD55_WriteVolCfg(XSPI_HandleTypeDef *hxspi, uint32_t addr, uint8_t value)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_1_LINE;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
+    sCommand.Instruction        = GD55_WRITE_VOL_CFG_REG_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_1_LINE;
+    sCommand.AddressWidth       = HAL_XSPI_ADDRESS_24_BITS;
+    sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_DISABLE;
+    sCommand.Address            = addr;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_1_LINE;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_DISABLE;
+    sCommand.DataLength         = 1;
+    sCommand.DummyCycles        = 0;
+    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Transmit(hxspi, &value, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+/**
+ * @brief  Verify GD55 responds properly in OPI DTR mode via 8-line RDID (0x9F).
+ */
+static void XSPI_GD55_VerifyOPI(XSPI_HandleTypeDef *hxspi)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+    uint8_t id[4] = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_8_LINES;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
+    sCommand.Instruction        = READ_ID_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_NONE;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
+    sCommand.DataLength         = sizeof(id);
+    sCommand.DummyCycles        = GD55_DUMMY_CLOCK_CYCLES_READ_OCTAL;
+    sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Receive(hxspi, id, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (id[0] != MFI_GD55) {
+        Error_Handler();
+    }
+}
+
+/**
+* @brief  Configure the memory in Octal DTR mode at 200 MHz.
+*         Configures dummy cycles & enters OPI at 50 MHz SPI, switches host
+*         MemoryType safely, verifies OPI link at 50 MHz, ramps XSPI2 to
+*         200 MHz (with DLL calibration wait), then re-verifies at 200 MHz.
 * @param  hxspi: XSPI handle
 * @retval None
 */
@@ -729,59 +871,56 @@ static void XSPI_NOR_OctalDTRModeCfg(XSPI_HandleTypeDef *hxspi)
 {
     if (xspi_nor_chip == XSPI_NOR_CHIP_MX66)
     {
-        /* Match array-read dummy (6) to CR2 DC before leaving SPI.
-         * Default DC=000 is 20 cycles; without this, 6-cycle 8DTRD is out of spec. */
+        /* Program CR2 DC=000 (20 dummy cycles, required for 200 MHz DTR). */
         XSPI_SPI_WriteEnable(hxspi);
-        XSPI_MX66_WriteCfg2(hxspi, MX66_CFG_ADDR_DUMMY_CYCLE, MX66_CFG_VAL_DC_6_CYCLES);
+        XSPI_MX66_WriteCfg2(hxspi, MX66_CFG_ADDR_DUMMY_CYCLE, MX66_CFG_VAL_DC_20_CYCLES);
         HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
 
-        /* Enter DTR OPI (CR2 DOPI=1). WRCR2 completion clears WEL (datasheet). */
+        /* Enter DTR OPI (CR2 DOPI=1). */
         XSPI_SPI_WriteEnable(hxspi);
         XSPI_MX66_WriteCfg2(hxspi, MX66_CFG_ADDR_IO_MODE, MX66_CFG_VAL_OCTAL_DTR);
         HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
 
-        /* Host sample timing for MX66 DQS pre-cycle (ST EnterDOPIMode order). */
-        if (HAL_XSPI_SetMemoryType(hxspi, HAL_XSPI_MEMTYPE_MACRONIX) != HAL_OK) {
+        /* Switch XSPI2 MemoryType to MACRONIX safely (without DeInit/XSPIM). */
+        XSPI_SetMemoryTypeSafe(hxspi, HAL_XSPI_MEMTYPE_MACRONIX);
+
+        /* Verify OPI link at 50 MHz before ramping to 200 MHz. */
+        XSPI_AutoPollingMemReady(hxspi);
+        if (XSPI_MX66_ReadCfg2OPI(hxspi, MX66_CFG_ADDR_IO_MODE) != MX66_CFG_VAL_OCTAL_DTR) {
+            Error_Handler();
+        }
+        if ((XSPI_MX66_ReadCfg2OPI(hxspi, MX66_CFG_ADDR_DUMMY_CYCLE) & 0x07U) != MX66_CFG_VAL_DC_20_CYCLES) {
+            Error_Handler();
+        }
+
+        /* Ramp XSPI2 SCLK from 50 MHz to 200 MHz and verify at operating speed. */
+        XSPI_SetClockPrescalerSafe(hxspi, XSPI2_CLK_PRESCALER_RUN);
+        XSPI_AutoPollingMemReady(hxspi);
+        if (XSPI_MX66_ReadCfg2OPI(hxspi, MX66_CFG_ADDR_IO_MODE) != MX66_CFG_VAL_OCTAL_DTR) {
             Error_Handler();
         }
     }
     else /* GD55 */
     {
-        XSPI_RegularCmdTypeDef sCommand = {0};
-        uint8_t reg = GD55_CFG_VAL_OCTAL_DTR_DQS;
-
-        /* WVCR 0x81, 24-bit addr (default ADS=0). Completes → chip in OPI;
-         * WEL cleared; volatile CFG overwrites immediately (GD datasheet). */
+        /* Program VCR Byte<1> = 0x10 (16 dummy cycles, required for 200 MHz DTR). */
         XSPI_SPI_WriteEnable(hxspi);
-
-        sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
-        sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_1_LINE;
-        sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
-        sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
-        sCommand.Instruction        = GD55_WRITE_VOL_CFG_REG_CMD;
-        sCommand.AddressMode        = HAL_XSPI_ADDRESS_1_LINE;
-        sCommand.AddressWidth       = HAL_XSPI_ADDRESS_24_BITS;
-        sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_DISABLE;
-        sCommand.Address            = GD55_CFG_ADDR_IO_MODE;
-        sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
-        sCommand.DataMode           = HAL_XSPI_DATA_1_LINE;
-        sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_DISABLE;
-        sCommand.DataLength         = 1;
-        sCommand.DummyCycles        = 0;
-        sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
-
-        if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
-            Error_Handler();
-        }
-        if (HAL_XSPI_Transmit(hxspi, &reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
-            Error_Handler();
-        }
+        XSPI_GD55_WriteVolCfg(hxspi, GD55_CFG_ADDR_DUMMY_CYCLE, GD55_CFG_VAL_DC_16_CYCLES);
         HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
-        /* MemoryType stays MICRON for GD55 Xccela. */
-    }
 
-    /* Both chips: now in OPI — poll WIP=0 with OPI RDSR (not SPI). */
-    XSPI_AutoPollingMemReady(hxspi);
+        /* Enter Octal DTR with DQS (VCR Byte<0> = 0xE7). MemoryType stays MICRON. */
+        XSPI_SPI_WriteEnable(hxspi);
+        XSPI_GD55_WriteVolCfg(hxspi, GD55_CFG_ADDR_IO_MODE, GD55_CFG_VAL_OCTAL_DTR_DQS);
+        HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
+
+        /* Verify OPI link at 50 MHz before ramping to 200 MHz. */
+        XSPI_AutoPollingMemReady(hxspi);
+        XSPI_GD55_VerifyOPI(hxspi);
+
+        /* Ramp XSPI2 SCLK from 50 MHz to 200 MHz and verify at operating speed. */
+        XSPI_SetClockPrescalerSafe(hxspi, XSPI2_CLK_PRESCALER_RUN);
+        XSPI_AutoPollingMemReady(hxspi);
+        XSPI_GD55_VerifyOPI(hxspi);
+    }
 }
 
 /**
@@ -970,7 +1109,7 @@ int32_t XSPI_NOR_EnableMemoryMappedMode(void)
     sCommand.Instruction   = page_prog_cmd;
     sCommand.DataMode      = HAL_XSPI_DATA_8_LINES;
     sCommand.DataLength    = 1;
-    sCommand.DQSMode       = HAL_XSPI_DQS_ENABLE;
+    sCommand.DQSMode       = HAL_XSPI_DQS_DISABLE;
 
     if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
     {
@@ -1105,6 +1244,8 @@ void XSPI_NOR_ResetAndDeInit(void)
         HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
     }
 
+    /* Ensure reset command has shifted out before waiting tREADY2/tRST. */
+    XSPI_WaitNotBusy(&hxspi2, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
     /* MX tREADY2 / GD tRST: ≥40 us from idle read/decode path */
     HAL_Delay(MEMORY_SWRESET_DELAY_MS);
 
@@ -1133,7 +1274,7 @@ int32_t XSPI_NOR_Erase4K(uint32_t EraseAddr)
     sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
     sCommand.DataMode           = HAL_XSPI_DATA_NONE;
     sCommand.DummyCycles        = 0;
-    sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
 
     if (chip == XSPI_NOR_CHIP_MX66) {
         sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_16_BITS;
@@ -1184,7 +1325,7 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
         sCommand.DataLength         = chunk;
         sCommand.DummyCycles        = 0;
-        sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+        sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
 
         if (chip == XSPI_NOR_CHIP_MX66) {
             sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_16_BITS;
