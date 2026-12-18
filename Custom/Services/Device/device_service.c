@@ -997,10 +997,10 @@ static void long_press_callback(void *user_data)
     LOG_SVC_INFO("Long press (2s) detected - enabling AP\r\n");
     
     if(communication_is_interface_connected(NETIF_NAME_WIFI_AP) == AICAM_FALSE){
-        LOG_SVC_INFO("AP is not connected, starting AP\r\n");
-        // Set LED to solid on (AP will be enabled)
-        device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
-        web_server_ap_sleep_timer_reset();
+        LOG_SVC_INFO("AP is not connected, requesting AP wake\r\n");
+        /* Offload AP start to web_server_ap_sleep_timer so the 10 ms button-scan
+         * loop is not blocked and AP start/stop stays serialized on one thread. */
+        web_server_ap_wake_request();
     } else {
         LOG_SVC_INFO("AP is already connected, maintaining solid LED\r\n");
         // Ensure LED is solid on

@@ -894,7 +894,8 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     
     // Extract AP sleep time (optional, only for AP mode) — fixed choices
     // matching the web UI: never (0) / 10 / 20 / 30 minutes (seconds).
-    uint32_t ap_sleep_time = 0;
+    // Preserve the stored value when the field is omitted (e.g. IP-only edit).
+    uint32_t ap_sleep_time = network_service_config.ap_sleep_time;
     if (strcmp(interface_str, "ap") == 0) {
         cJSON* sleep_time_item = cJSON_GetObjectItem(request_json, "ap_sleep_time");
         if (sleep_time_item && cJSON_IsNumber(sleep_time_item)) {
@@ -905,13 +906,13 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
                 return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
                                           "AP sleep time must be 0 (never), 600, 1200 or 1800 seconds");
             }
-        }
-        network_service_config.ap_sleep_time = ap_sleep_time;
-        //update to web server
-        result = web_server_ap_sleep_timer_update(ap_sleep_time);
-        if (result != AICAM_OK) {
-            cJSON_Delete(request_json);
-            return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set AP sleep time");
+            network_service_config.ap_sleep_time = ap_sleep_time;
+            //update to web server
+            result = web_server_ap_sleep_timer_update(ap_sleep_time);
+            if (result != AICAM_OK) {
+                cJSON_Delete(request_json);
+                return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set AP sleep time");
+            }
         }
     }
 

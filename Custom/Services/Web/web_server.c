@@ -33,7 +33,8 @@
 #include "sl_net_netif.h"
 
 #define WEB_SERVER_STACK_SIZE (1024 * 32)
-#define WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE (1024 * 8)
+#define WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE (1024 * 12)
+#define WEB_SERVER_AP_WAKE_MAX_RETRIES 3U
 
  /* ==================== Web Debug Logging (see WEB_DEBUG in web_config.h) ==================== */
  #if WEB_DEBUG
@@ -249,18 +250,18 @@ static void web_conn_forget(struct mg_connection *c)
      }
 
     /* Initialize AP sleep timer from configuration */
-    network_service_config_t *config = NULL;
-    
-    // Dynamically allocate configuration structure
-    aicam_result_t result = json_config_get_network_service_config(config);
-    if (result == AICAM_OK) {
+    network_service_config_t *config = (network_service_config_t *)buffer_calloc(1, sizeof(network_service_config_t));
+    if (config != NULL && json_config_get_network_service_config(config) == AICAM_OK) {
         web_server_ap_sleep_timer_init(config->ap_sleep_time);
-        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with %u seconds timeout", 
+        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with %u seconds timeout",
                      config->ap_sleep_time);
     } else {
-        /* Use default timeout if config is not available */
-        web_server_ap_sleep_timer_init(600); // 10 minutes default
-        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with default 600 seconds timeout");
+        /* Fallback matches json_config_mgr default: 0 = never auto-sleep AP */
+        web_server_ap_sleep_timer_init(0);
+        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with default 0 seconds timeout (no sleep)");
+    }
+    if (config != NULL) {
+        buffer_free(config);
     }
 
     LOG_SVC_INFO("[WEB_SERVER] Starting web server task...\r\n");
@@ -1449,6 +1450,7 @@ aicam_result_t web_server_ap_sleep_timer_init(uint32_t sleep_timeout)
     g_web_server.ap_sleep_timeout = sleep_timeout;
     g_web_server.last_request_time = get_relative_timestamp();
     g_web_server.ap_sleep_enabled = AICAM_TRUE;
+    g_web_server.ap_wake_retries = 0;
     
     LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with timeout: %u seconds\n", sleep_timeout);
     return AICAM_OK;
@@ -1463,9 +1465,22 @@ aicam_result_t web_server_ap_sleep_timer_reset(void)
     /* Unconditional: last_request_time is THE web-activity timestamp. It
      * feeds both the AP sleep countdown and the low-power 90 s web-idle
      * sleep check, so it must keep refreshing even when the AP sleep
-     * feature is disabled — system sleep is a separate config. */
+     * feature is disabled — system sleep is a separate config.
+     * Note: this only extends an already-running AP; it never wakes a
+     * stopped AP (USB/PoE/STA HTTP traffic must not re-enable a slept AP). */
     g_web_server.last_request_time = get_relative_timestamp();
 
+    return AICAM_OK;
+}
+
+aicam_result_t web_server_ap_wake_request(void)
+{
+    if (!g_web_server.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    g_web_server.last_request_time = get_relative_timestamp();
+    g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
     return AICAM_OK;
 }
 
@@ -1491,21 +1506,51 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
         return AICAM_OK;
     }
 
-    if (!g_web_server.ap_sleep_enabled ) {
-        return AICAM_OK; // AP sleep feature disabled — everything below is AP-sleep behavior only
-    }
-
-    if(g_web_server.ap_sleep_timeout == 0) {
-        // no sleep timeout, keep AP running
-        return AICAM_OK;
-    }
     if (sl_net_wifi_is_recovering()) {
         // Let sl_net_thread finish Wi-Fi firmware recovery instead of colliding
         // with SL_STATUS_BUSY (4) every second.
         return AICAM_OK;
     }
-    else if (time_since_last_request >= g_web_server.ap_sleep_timeout) {
-        
+
+    /* Handle explicit AP wake requests (e.g. 2s button long-press or switching
+     * ap_sleep_time from non-0 to 0) on this owner thread, even when
+     * ap_sleep_timeout == 0. Bounded retries handle transient Wi-Fi busy states
+     * without spamming permanent failures; LED is synced to actual AP state. */
+    if (g_web_server.ap_wake_retries > 0) {
+        if (communication_is_interface_connected(NETIF_NAME_WIFI_AP) == AICAM_FALSE) {
+            LOG_SVC_INFO("[WEB_SERVER] Explicit AP wake requested, starting AP (retries left=%u)",
+                         (unsigned)g_web_server.ap_wake_retries);
+            aicam_result_t ret = communication_start_interface(NETIF_NAME_WIFI_AP);
+            if (ret == AICAM_OK) {
+                g_web_server.ap_wake_retries = 0;
+                g_web_server.last_request_time = get_relative_timestamp();
+                device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+            } else {
+                LOG_SVC_ERROR("[WEB_SERVER] Failed to start AP: %d", ret);
+                if (ret == AICAM_ERROR_NOT_SUPPORTED || g_web_server.ap_wake_retries <= 1) {
+                    g_web_server.ap_wake_retries = 0;
+                    device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
+                } else {
+                    g_web_server.ap_wake_retries--;
+                }
+            }
+        } else {
+            g_web_server.ap_wake_retries = 0;
+            device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+        }
+        return AICAM_OK;
+    }
+
+    if (!g_web_server.ap_sleep_enabled) {
+        return AICAM_OK; // AP sleep feature disabled — everything below is AP-sleep behavior only
+    }
+
+    if (g_web_server.ap_sleep_timeout == 0) {
+        // no sleep timeout, keep AP running
+        return AICAM_OK;
+    }
+
+    if (time_since_last_request >= g_web_server.ap_sleep_timeout) {
         // Shutdown AP hotspot
         if (communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
             LOG_SVC_INFO("[WEB_SERVER] AP is connected, AP sleep timeout reached (%u seconds), shutting down AP hotspot", (uint32_t)g_web_server.ap_sleep_timeout);
@@ -1518,27 +1563,13 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
             }
         }
-        
-        return AICAM_OK;
-    } else {
+    } else if (communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
         // Log remaining time for debugging (only every 60 seconds to avoid spam)
         static uint32_t last_log_time = 0;
         if (current_time - last_log_time >= 60) {
             last_log_time = current_time;
             uint32_t remaining_time = g_web_server.ap_sleep_timeout - time_since_last_request;
             LOG_SVC_DEBUG("[WEB_SERVER] AP sleep timer: %u seconds remaining", remaining_time);
-        }
-
-        if(communication_is_interface_connected(NETIF_NAME_WIFI_AP) == AICAM_FALSE) {
-            LOG_SVC_INFO("[WEB_SERVER] AP is not connected, starting AP");
-            aicam_result_t ret = communication_start_interface(NETIF_NAME_WIFI_AP);
-            if (ret != AICAM_OK) {
-                LOG_SVC_ERROR("[WEB_SERVER] Failed to start AP: %d", ret);
-            }
-            else {
-                // Set indicator to solid on (AP on, system running)
-                device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
-            }
         }
     }
     
@@ -1599,7 +1630,14 @@ aicam_result_t web_server_ap_sleep_timer_update(uint32_t sleep_timeout)
     if (!g_web_server.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    LOG_SVC_INFO("[WEB_SERVER] Updating AP sleep timer to %u seconds", sleep_timeout);
+    uint32_t prev_timeout = g_web_server.ap_sleep_timeout;
+    LOG_SVC_INFO("[WEB_SERVER] Updating AP sleep timer from %u to %u seconds",
+                 prev_timeout, sleep_timeout);
     g_web_server.ap_sleep_timeout = sleep_timeout;
+    g_web_server.last_request_time = get_relative_timestamp();
+    if (prev_timeout != 0 && sleep_timeout == 0) {
+        /* Explicit non-0 -> 0 ("never") transition: wake AP if it was asleep. */
+        g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
+    }
     return AICAM_OK;
 }   
