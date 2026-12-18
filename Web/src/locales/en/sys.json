@@ -966,7 +966,7 @@
       "retry_all": "Retry All",
       "retry_all_ok": "Reset records",
       "no_records": "No records",
-      "saved_reboot_hint": "Configuration saved. Camera parameters take effect after reboot or next wake-up",
+      "saved_reboot_hint": "Configuration saved. Takes effect on next wake-up capture",
       "saved_immediate_hint": "Configuration saved. Takes effect immediately",
       "save_failed": "Save failed",
       "state_pending": "Pending",

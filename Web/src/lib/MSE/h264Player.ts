@@ -280,7 +280,8 @@ export default class H264Player {
                     window.dispatchEvent(new CustomEvent('wv_work', { detail: false }));
                     break;
                 case 'open':
-                    // Connected: hide loading
+                    // Connected: hide loading and restore error retry budget
+                    this.wsRetryCount = 3;
                     logStreamError('WS', 'open', '', 'connected');
                     window.dispatchEvent(new CustomEvent('wv_work', { detail: true }));
                     window.dispatchEvent(new CustomEvent('wv_open'));
@@ -297,14 +298,39 @@ export default class H264Player {
                     // Unexpected socket close while streaming (network drop /
                     // radio hole); the worker is reconnecting on its own.
                     logStreamError('WS', 'reconnect', String(msg.code ?? ''), msg.reason || 'unexpected close');
+                    if (msg.code === 4001) {
+                        // Encoder session / resolution changed: rebuild jmuxer + MSE cleanly
+                        // so the new SPS/PPS does not stall the old SourceBuffer.
+                        this.waitForKeyframe = true;
+                        try {
+                            this.decoderWorker?.postMessage({ cmd: 'reset' });
+                        } catch {
+                            // worker may be gone during teardown
+                        }
+                        this.triggerRecovery('stream-reset');
+                    }
                     break;
                 case 'error':
                     window.dispatchEvent(new CustomEvent('wv_error', { detail: msg.error }));
                     logStreamError('WS', 'socket-error', '', msg.error || 'ws error');
                     // Keep loading visible while retrying
                     window.dispatchEvent(new CustomEvent('wv_work', { detail: false }));
+                    if (this.recoveryInFlight) {
+                        break;
+                    }
                     this.wsRetryCount -= 1;
                     if (this.wsRetryCount > 0) {
+                        this.waitForKeyframe = true;
+                        this.firstFrame = 0;
+                        this.frameIndex = 0;
+                        try {
+                            this.decoderWorker?.postMessage({ cmd: 'reset' });
+                        } catch {
+                            // worker may be gone during teardown
+                        }
+                        if (this.videoPlayer && this.videoElement) {
+                            this.videoPlayer.resetLivePreview(this.videoElement);
+                        }
                         this.resetStartState().start(this.wsUrl);
                     }
                     break;
@@ -428,7 +454,6 @@ export default class H264Player {
         this.playbackStallStartedAt = 0;
         this.initWorkers();
         this.wsConnect(url);
-        this.decodeWorker?.postMessage({ type: 'init' });
         return this;
     }
 
@@ -928,6 +953,15 @@ export default class H264Player {
             }
         }
         this.type = 'video';
+        if (this.decoderWorker !== null) {
+            try {
+                this.decoderWorker.postMessage({ cmd: 'stop' });
+            } catch {
+                // ignore
+            }
+            this.decoderWorker.terminate();
+            this.decoderWorker = null;
+        }
         if (this.decodeWorker !== null) {
             this.decodeWorker.postMessage({ cmd: 'stop' });
             this.decodeWorker.terminate();

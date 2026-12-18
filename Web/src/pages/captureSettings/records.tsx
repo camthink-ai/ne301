@@ -362,8 +362,8 @@ to: appliedTo,
       {/* Status bar */}
       {status && (
         <div className="text-xs text-gray-600 flex flex-wrap gap-x-4 gap-y-1 bg-gray-100 p-2 rounded">
-          <span>{i18n._('sys.capture_settings.state_pending')}: {status.pending_count}</span>
           <span>{i18n._('sys.capture_settings.state_sent')}: {status.sent_count}</span>
+          <span>{i18n._('sys.capture_settings.state_pending')}: {status.pending_count}</span>
           <span>{i18n._('sys.capture_settings.state_failed')}: {status.failed_count}</span>
           <span>{i18n._('sys.capture_settings.state_local')}: {status.local_count}</span>
           <span>{i18n._('sys.capture_settings.free_space')}: {((status.bytes_available_kb ?? 0) / 1024).toFixed(0)} MB</span>

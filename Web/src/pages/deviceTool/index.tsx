@@ -177,7 +177,6 @@ export default function DeviceTool() {
   });
   const [runtimeCapSaving, setRuntimeCapSaving] = useState(false);
   // Sleep-wake (fast) capture params — same GET as runtime (camera/config).
-  const [fastSkipFrames, setFastSkipFrames] = useState(0);
   const [fastResolution, setFastResolution] = useState(0);
   const [fastJpegQuality, setFastJpegQuality] = useState(60);
   const [sleepCapSaving, setSleepCapSaving] = useState(false);
@@ -187,7 +186,6 @@ export default function DeviceTool() {
     try {
       const res = await getRuntimeCaptureReq();
       const ic = res.data.image_config as RuntimeCaptureConfig & {
-        fast_capture_skip_frames?: number;
         fast_capture_resolution?: number;
         fast_capture_jpeg_quality?: number;
       };
@@ -196,7 +194,6 @@ export default function DeviceTool() {
         runtime_capture_jpeg_quality: ic?.runtime_capture_jpeg_quality ?? 60,
         ai_capture_enable: ic?.ai_capture_enable !== false,
       });
-      setFastSkipFrames(typeof ic?.fast_capture_skip_frames === 'number' ? ic.fast_capture_skip_frames : 0);
       setFastResolution(typeof ic?.fast_capture_resolution === 'number' ? ic.fast_capture_resolution : 0);
       setFastJpegQuality(typeof ic?.fast_capture_jpeg_quality === 'number' ? ic.fast_capture_jpeg_quality : 60);
     } catch (error) {
@@ -227,11 +224,10 @@ export default function DeviceTool() {
     try {
       setSleepCapSaving(true);
       await setHardwareInfoReq({
-        fast_capture_skip_frames: fastSkipFrames,
         fast_capture_resolution: fastResolution,
         fast_capture_jpeg_quality: fastJpegQuality,
       } as SetHardwareInfoReq);
-      toast.warning(i18n._('sys.capture_settings.saved_reboot_hint'));
+      toast.success(i18n._('sys.capture_settings.saved_reboot_hint'));
     } catch (error) {
       console.error('handleSleepCapSave', error);
       throw error;
@@ -605,19 +601,6 @@ export default function DeviceTool() {
                                 </button>
                                 {sleepCapOpen && (
                                   <div className="border border-gray-200 border-solid p-4 rounded-md mt-2 flex flex-col">
-                                    <div className="flex justify-between gap-2 flex-1 pr-0">
-                                      <Label className="text-sm text-text-primary shrink-0">
-                                        {i18n._('sys.hardware_management.fast_capture_skip_frames')}
-                                      </Label>
-                                      <NumberField
-                                        className="w-24 text-right"
-                                        min={0}
-                                        max={300}
-                                        value={fastSkipFrames}
-                                        onCommit={setFastSkipFrames}
-                                      />
-                                    </div>
-                                    <Separator className="my-2" />
                                     <div className="flex justify-between gap-2 flex-1 pr-0">
                                       <Label className="text-sm text-text-primary shrink-0">
                                         {i18n._('sys.hardware_management.fast_capture_resolution')}

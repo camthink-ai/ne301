@@ -968,7 +968,7 @@
       "retry_all": "全部重试",
       "retry_all_ok": "已重置以下记录",
       "no_records": "暂无记录",
-      "saved_reboot_hint": "配置已保存，相机参数需重启设备或下次唤醒后生效",
+      "saved_reboot_hint": "配置已保存，下次唤醒抓拍生效",
       "saved_immediate_hint": "配置已保存，已立即生效",
       "save_failed": "保存失败",
       "state_pending": "待上传",
