@@ -51,7 +51,7 @@
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN PFP */
-
+extern void wdg_ewi_irq_capture(uint32_t exc_return, uint32_t entry_sp);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -186,6 +186,19 @@ __attribute__((naked)) void HardFault_Handler(void)
   __asm volatile ("mov r0, lr\n"
                   "mov r1, sp\n"
                   "b hardfault_body");
+}
+
+/**
+  * @brief IWDG Early Wakeup Interrupt (~2s before hardware reset).
+  *        Naked entry preserves EXC_RETURN (LR) and stacked-frame SP so
+  *        wdg_ewi_irq_capture() records the exact interrupted PC/LR/BT and
+  *        ThreadX thread state into Backup SRAM, then returns via EXC_RETURN.
+  */
+__attribute__((naked)) void IWDG_IRQHandler(void)
+{
+  __asm volatile ("mov r0, lr\n"
+                  "mov r1, sp\n"
+                  "b wdg_ewi_irq_capture");
 }
 
 __attribute__((noreturn)) static void memmanage_body(uint32_t exc_return, uint32_t entry_sp)

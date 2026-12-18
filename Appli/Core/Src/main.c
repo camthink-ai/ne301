@@ -439,7 +439,8 @@ void StartMainTask(void *argument)
         }
     }
 
-    if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) __HAL_RCC_CLEAR_RESET_FLAGS();
+    wdg_dump_last_reset_info();
+    __HAL_RCC_CLEAR_RESET_FLAGS();
     
     printf("MAIN: %lu ms\r\n", (unsigned long)rtc_get_uptime_ms());
 

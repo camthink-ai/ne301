@@ -16,5 +16,7 @@ typedef struct {
 
 void wdg_register(void);
 void wdg_task_change_priority(osPriority_t priority);
+void wdg_ewi_irq_capture(uint32_t exc_return, uint32_t entry_sp);
+void wdg_dump_last_reset_info(void);
 
 #endif
