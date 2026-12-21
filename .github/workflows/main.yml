@@ -6,6 +6,7 @@ on:
       - '*'
     tags:
       - '*'
+      - '!*-base'
   pull_request:
     branches:
       - '*'
@@ -111,6 +112,9 @@ jobs:
         id: context
         run: |
           set -e
+          # Container runs as root over a bind-mounted /workspace; trust it so git rev-list/rev-parse work
+          git config --global --add safe.directory /workspace
+
           REF="${{ github.ref }}"
           EVENT="${{ github.event_name }}"
           MANUAL_VERSION="${{ inputs.version }}"
@@ -121,9 +125,14 @@ jobs:
             VERSION="$MANUAL_VERSION"
             echo "Using manually specified version: $VERSION"
           elif echo "$REF" | grep -q "^refs/tags/"; then
-            IS_TAG=true
             VERSION="${REF#refs/tags/}"
-            echo "Detected tag: $VERSION"
+            if [[ "$VERSION" == *-base ]]; then
+              IS_TAG=false
+              echo "Detected baseline tag (skipping release): $VERSION"
+            else
+              IS_TAG=true
+              echo "Detected tag: $VERSION"
+            fi
           else
             IS_TAG=false
             VERSION="${GITHUB_SHA:0:7}"
@@ -169,6 +178,7 @@ jobs:
           uname -a
           source /etc/profile.d/stedgeai.sh
           stedgeai --version 2>/dev/null | head -1 || echo "stedgeai version check skipped"
+          make version STEDGEAI_VARIANT=${{ matrix.stedgeai_variant }}
 
       - name: Build firmware
         run: |

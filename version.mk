@@ -13,8 +13,9 @@
 #
 # BUILD number priority:
 #   1. Command line: VERSION_BUILD=xxx
-#   2. CI environment: CI_PIPELINE_IID, BUILD_NUMBER, GITHUB_RUN_NUMBER
-#   3. Git commit count (automatic)
+#   2. Git commit count since v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base tag
+#   3. CI environment: CI_PIPELINE_IID, BUILD_NUMBER, GITHUB_RUN_NUMBER
+#   4. Total git commit count (fallback)
 #
 # Reset BUILD count for new version:
 #   git tag v2.3.1-base   # Creates baseline, BUILD starts from 0
@@ -35,7 +36,7 @@ VERSION_SUFFIX :=
 # =============================================================================
 # Build number auto-generation
 # =============================================================================
-# Priority: Command line > CI environment > Git commit count
+# Priority: Command line > Git -base tag count > CI environment > Total git commits
 #
 # Auto-generation based on git commit count from a baseline tag/commit.
 # Each commit increments the build number, ensuring uniqueness.
@@ -43,21 +44,23 @@ VERSION_SUFFIX :=
 # To reset build count: create a tag "v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base"
 # =============================================================================
 
-# Check if VERSION_BUILD is provided via command line or CI
+# Check if VERSION_BUILD is provided via command line
 ifndef VERSION_BUILD
-  # Try CI environment variables first
-  ifdef CI_PIPELINE_IID
+  # Prefer git commit count since the version baseline tag so local and CI builds
+  # share the same BUILD number and reset cleanly on vMAJOR.MINOR.PATCH-base.
+  VERSION_BASE_TAG := v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base
+  GIT_BASE_BUILD_COUNT := $(strip $(shell git rev-list --count $(VERSION_BASE_TAG)..HEAD 2>/dev/null))
+  ifneq ($(GIT_BASE_BUILD_COUNT),)
+    VERSION_BUILD := $(GIT_BASE_BUILD_COUNT)
+  else ifdef CI_PIPELINE_IID
     VERSION_BUILD := $(CI_PIPELINE_IID)
   else ifdef BUILD_NUMBER
     VERSION_BUILD := $(BUILD_NUMBER)
   else ifdef GITHUB_RUN_NUMBER
     VERSION_BUILD := $(GITHUB_RUN_NUMBER)
   else
-    # Auto-generate from git commit count
-    # Count commits since the version baseline tag, or all commits if no tag exists
-    VERSION_BASE_TAG := v$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)-base
-    GIT_BUILD_COUNT := $(shell git rev-list --count $(VERSION_BASE_TAG)..HEAD 2>/dev/null || git rev-list --count HEAD 2>/dev/null || echo 0)
-    VERSION_BUILD := $(GIT_BUILD_COUNT)
+    # Fallback: count all commits if no baseline tag exists
+    VERSION_BUILD := $(strip $(shell git rev-list --count HEAD 2>/dev/null || echo 0))
   endif
 endif
 
