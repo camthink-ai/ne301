@@ -3146,6 +3146,7 @@ aicam_result_t upload_coordinator_start(void)
     if (!g_up.initialized) return AICAM_ERROR_NOT_INITIALIZED;
     if (g_up.running) return AICAM_OK;
 
+    (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE);
     g_up.running = AICAM_TRUE;
     osThreadAttr_t attr = {
         .name = "upload_co",
@@ -3181,15 +3182,41 @@ aicam_result_t upload_coordinator_stop(void)
 {
     if (!g_up.running) return AICAM_OK;
 
+    g_up.running = AICAM_FALSE;
+    (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_TRUE);
     upload_event_t ev = EV_SHUTDOWN;
     osMessageQueuePut(g_up.queue, &ev, 0, 0);
 
-    if (g_up.task_handle) {
-        osThreadJoin(g_up.task_handle);
-        osThreadTerminate(g_up.task_handle);
-        g_up.task_handle = NULL;
+    osThreadId_t task = g_up.task_handle;
+    g_up.task_handle = NULL;
+    if (task && task != osThreadGetId()) {
+        /* Detached threads cannot use osThreadJoin() (returns osErrorResource
+         * immediately on ThreadX CMSIS-RTOS2). Poll state cooperatively so
+         * in-flight socket/FS calls finish before reaping the TCB. */
+        uint32_t t0 = osKernelGetTickCount();
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - t0) < 5000U) {
+            osThreadState_t st = osThreadGetState(task);
+            if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                exited = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("upload coordinator task did not exit within 5000ms, force-terminating");
+        }
+        osThreadTerminate(task);
     }
-    g_up.running = AICAM_FALSE;
+    /* Drain any leftover queued events (including unconsumed EV_SHUTDOWN if
+     * upload_task exited via SERVICE_EVENT_UPLOAD_STOP before reaching
+     * osMessageQueueGet) so a subsequent upload_coordinator_start() starts
+     * cleanly (start() re-kicks pending records). */
+    if (g_up.queue) {
+        upload_event_t stale_ev;
+        while (osMessageQueueGet(g_up.queue, &stale_ev, NULL, 0) == osOK) {}
+    }
+    (void)service_set_event_flags(SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE);
     g_up.state = SERVICE_STATE_INITIALIZED;
     return AICAM_OK;
 }
@@ -3315,9 +3342,10 @@ static aicam_result_t wait_for_upload_channel(uint32_t timeout_ms)
         if (!webhook_service_is_enabled()) return AICAM_ERROR_UNAVAILABLE;
         if (!(service_get_ready_flags() & SERVICE_READY_STA)) {
             (void)service_wait_for_ready(
-                SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED,
+                SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP,
                 AICAM_FALSE, timeout_ms);
-            if (service_get_ready_flags() & SERVICE_READY_NETIF_ALL_FAILED)
+            if (!g_up.running ||
+                (service_get_ready_flags() & (SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP)))
                 return AICAM_ERROR_UNAVAILABLE;
         }
         return AICAM_OK;
@@ -3329,16 +3357,18 @@ static aicam_result_t wait_for_upload_channel(uint32_t timeout_ms)
     UPLOAD_LOG("wait_channel: MQTT not ready, waiting up to %lu ms...\r\n",
            (unsigned long)timeout_ms);
     (void)service_wait_for_ready(
-        SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED,
+        SERVICE_READY_STA | SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP,
         AICAM_FALSE, timeout_ms);
-    if (service_get_ready_flags() & SERVICE_READY_NETIF_ALL_FAILED) {
-        UPLOAD_LOG("wait_channel: all netifs failed, aborting\r\n");
+    if (!g_up.running ||
+        (service_get_ready_flags() & (SERVICE_READY_NETIF_ALL_FAILED | SERVICE_EVENT_UPLOAD_STOP))) {
+        UPLOAD_LOG("wait_channel: all netifs failed or stopping, aborting\r\n");
         return AICAM_ERROR_UNAVAILABLE;
     }
-    if (mqtt_service_is_running() && !mqtt_service_is_connected()) {
-        (void)mqtt_service_wait_for_event(MQTT_EVENT_CONNECTED, AICAM_FALSE, timeout_ms);
+    if (g_up.running && mqtt_service_is_running() && !mqtt_service_is_connected()) {
+        (void)service_wait_event_quiet(
+            MQTT_NET_CONNECTED | SERVICE_EVENT_UPLOAD_STOP, AICAM_FALSE, timeout_ms);
     }
-    return (mqtt_service_is_running() && mqtt_service_is_connected())
+    return (g_up.running && mqtt_service_is_running() && mqtt_service_is_connected())
            ? AICAM_OK : AICAM_ERROR_TIMEOUT;
 }
 

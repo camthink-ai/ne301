@@ -497,19 +497,29 @@ aicam_result_t rtsp_service_stop(void)
     }
     osMutexRelease(g_rtsp_ctx.mutex);
 
+    /* Wake send task immediately if waiting on empty queue */
+    if (s_send_q.sem_data) {
+        osSemaphoreRelease(s_send_q.sem_data);
+    }
+
     /* Wait for the send task to exit cleanly, then terminate/delete it so
      * ThreadX releases its TCB and static stack registration before the next
      * rtsp_service_start() (omitting osThreadTerminate made every restart
      * fail with "RTSP: failed to create send task"). */
     if (s_send_task_handle) {
         uint32_t wait_start = osKernelGetTickCount();
-        do {
-            osDelay(50);
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - wait_start) < 2500U) {
             osThreadState_t state = osThreadGetState(s_send_task_handle);
-            if (state == osThreadTerminated || state == osThreadInactive) {
+            if (state == osThreadTerminated || state == osThreadInactive || state == osThreadError) {
+                exited = AICAM_TRUE;
                 break;
             }
-        } while ((osKernelGetTickCount() - wait_start) < 1500);
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("RTSP: send task did not exit within 2500ms, force-terminating");
+        }
         osThreadTerminate(s_send_task_handle);
         s_send_task_handle = NULL;
     }
@@ -520,13 +530,18 @@ aicam_result_t rtsp_service_stop(void)
      * so we must NOT close them here - that would be a double-close. */
     if (g_rtsp_ctx.server_task_handle) {
         uint32_t wait_start = osKernelGetTickCount();
-        do {
-            osDelay(100);
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - wait_start) < 3000U) {
             osThreadState_t state = osThreadGetState(g_rtsp_ctx.server_task_handle);
-            if (state == osThreadTerminated || state == osThreadInactive) {
+            if (state == osThreadTerminated || state == osThreadInactive || state == osThreadError) {
+                exited = AICAM_TRUE;
                 break;
             }
-        } while ((osKernelGetTickCount() - wait_start) < 3000);
+            osDelay(20);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("RTSP: server task did not exit within 3000ms, force-terminating");
+        }
 
         osThreadTerminate(g_rtsp_ctx.server_task_handle);
         g_rtsp_ctx.server_task_handle = NULL;
@@ -673,11 +688,12 @@ aicam_result_t rtsp_service_kick_client(const char *session_id)
     osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
     rtsp_client_t *client = rtsp_find_client_by_session(session_id);
     if (client) {
-        LOG_SVC_INFO("RTSP: Kicking client session=%s", session_id);
-        if (client->tcp_socket >= 0) {
-            close(client->tcp_socket);
-            client->tcp_socket = -1;
-        }
+        LOG_SVC_INFO("RTSP: Kicking client session=%s (deferred release)", session_id);
+        /* Defer close() to rtsp_server_task (the socket owner) — closing a
+         * socket from a foreign thread while server_task is in select() or
+         * send_task is in send() corrupts select_waiting / netconn state. */
+        client->playing = AICAM_FALSE;
+        client->stalled = AICAM_TRUE;
     }
     osMutexRelease(g_rtsp_ctx.mutex);
     return client ? AICAM_OK : AICAM_ERROR_NOT_FOUND;
@@ -1058,6 +1074,14 @@ static void rtsp_accept_client(void)
     }
 
     memset(client, 0, sizeof(rtsp_client_t));
+    /* Cap blocking TCP send() duration so a stalled peer can never wedge
+     * rtsp_send_task / rtsp_server_task across rtsp_service_stop().
+     * Note: LWIP_SO_SNDRCVTIMEO_NONSTANDARD == 1 expects an int in ms. */
+    {
+        int snd_timeout_ms = 2000;
+        (void)setsockopt(client_sock, SOL_SOCKET, SO_SNDTIMEO,
+                         &snd_timeout_ms, sizeof(snd_timeout_ms));
+    }
     client->tcp_socket = client_sock;
     client->client_addr = client_addr;
     client->in_use = AICAM_TRUE;

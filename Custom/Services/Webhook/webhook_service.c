@@ -19,6 +19,7 @@
 #include "cJSON.h"
 #include "device_service.h"
 #include "communication_service.h"
+#include "service_init.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,6 +234,7 @@ aicam_result_t webhook_service_start(void)
     if (!g_webhook.initialized) return AICAM_ERROR_NOT_INITIALIZED;
     if (g_webhook.running) return AICAM_OK;
 
+    (void)service_set_event_flags(SERVICE_EVENT_WEBHOOK_STOP, AICAM_FALSE);
     g_webhook.running = AICAM_TRUE;
     g_webhook.state = SERVICE_STATE_RUNNING;
 
@@ -260,18 +262,45 @@ aicam_result_t webhook_service_stop(void)
     if (!g_webhook.running) return AICAM_OK;
 
     g_webhook.running = AICAM_FALSE;
+    (void)service_set_event_flags(SERVICE_EVENT_WEBHOOK_STOP, AICAM_TRUE);
 
     /* Send a NULL pointer to wake up the task so it can exit */
     webhook_push_msg_t *stop_ptr = NULL;
     osMessageQueuePut(g_webhook.queue, &stop_ptr, 0, 0);
 
-    if (g_webhook.task_handle) {
-        osThreadJoin(g_webhook.task_handle);
-        /* osThreadJoin only waits but does NOT release the ThreadX TCB.
-         * osThreadTerminate calls tx_thread_delete to free kernel resources. */
-        osThreadTerminate(g_webhook.task_handle);
-        g_webhook.task_handle = NULL;
+    osThreadId_t task = g_webhook.task_handle;
+    g_webhook.task_handle = NULL;
+    if (task && task != osThreadGetId()) {
+        /* Detached threads cannot use osThreadJoin() on ThreadX CMSIS-RTOS2;
+         * poll state cooperatively before calling osThreadTerminate() to reap TCB. */
+        uint32_t t0 = osKernelGetTickCount();
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - t0) < 5000U) {
+            osThreadState_t st = osThreadGetState(task);
+            if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                exited = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("Webhook push task did not exit within 5000ms, force-terminating");
+        }
+        osThreadTerminate(task);
     }
+    /* Drain any unconsumed NULL stop sentinel (and free leftover queued msgs)
+     * so a subsequent webhook_service_start() won't immediately exit on it. */
+    if (g_webhook.queue) {
+        webhook_push_msg_t *stale = NULL;
+        while (osMessageQueueGet(g_webhook.queue, &stale, NULL, 0) == osOK) {
+            if (stale) {
+                if (stale->jpeg_data) buffer_free(stale->jpeg_data);
+                if (stale->ai_result_json) cJSON_free(stale->ai_result_json);
+                buffer_free(stale);
+            }
+        }
+    }
+    (void)service_set_event_flags(SERVICE_EVENT_WEBHOOK_STOP, AICAM_FALSE);
 
     g_webhook.state = SERVICE_STATE_INITIALIZED;
     LOG_SVC_INFO("Webhook service stopped");
@@ -484,11 +513,21 @@ static void webhook_push_task(void *arg)
                     LOG_SVC_WARN("Webhook: network wait timed out (10s)");
                     break;
                 }
-                osDelay(500);
+                if (service_wait_event_quiet(SERVICE_EVENT_WEBHOOK_STOP, AICAM_FALSE, 500)) {
+                    break;
+                }
             }
             LOG_SVC_INFO("Webhook: network ready after %lu ms (type=%d)",
                          (unsigned long)(osKernelGetTickCount() - wait_start),
                          communication_get_current_type());
+        }
+
+        if (!g_webhook.running) {
+            g_webhook.push_in_progress = AICAM_FALSE;
+            buffer_free(msg->jpeg_data);
+            if (msg->ai_result_json) cJSON_free(msg->ai_result_json);
+            buffer_free(msg);
+            break;
         }
 
         aicam_result_t ret = webhook_do_push(msg->jpeg_data, msg->jpeg_size,

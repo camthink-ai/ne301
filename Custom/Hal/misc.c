@@ -332,11 +332,20 @@ static int key_init(void *priv)
     key_regitster_cb(&f_key, KEY_EVENT_LONG_PRESS, key_long_press);
     key->handle = (uint32_t)&f_key;
     key->mtx_id = osMutexNew(NULL);
+    if (key->mtx_id == NULL) {
+        LOG_DRV_ERROR("key_init: failed to create mutex\r\n");
+        key->handle = 0;
+        return -1;
+    }
     key->type = MISC_TYPE_BUTTON;
     key->is_init = true;
     key_processId = osThreadNew(keyProcess, key, &keyTask_attributes);
     if (key_processId == NULL) {
+        LOG_DRV_ERROR("key_init: failed to create keyTask\r\n");
         key->is_init = false;
+        osMutexDelete(key->mtx_id);
+        key->mtx_id = NULL;
+        key->handle = 0;
         return -1;
     }
     return 0;

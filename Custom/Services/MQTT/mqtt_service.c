@@ -1388,13 +1388,15 @@ aicam_result_t mqtt_service_start(void)
             .stack_mem = mqtt_connect_task_stack,
             .stack_size = sizeof(mqtt_connect_task_stack),
         };
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE);
+        g_mqtt_service.connect_task_running = AICAM_TRUE;
         g_mqtt_service.connect_task_handle = osThreadNew(mqtt_connect_task, NULL, &mqtt_connect_task_attributes);
         if (g_mqtt_service.connect_task_handle == NULL) {
             LOG_SVC_ERROR("Failed to create MQTT connection task");
+            g_mqtt_service.connect_task_running = AICAM_FALSE;
             g_mqtt_service.running = AICAM_FALSE;
             return AICAM_ERROR_NO_MEMORY;
         }
-        g_mqtt_service.connect_task_running = AICAM_TRUE;
         LOG_SVC_INFO("MQTT connection task created");
     }
 
@@ -1414,12 +1416,31 @@ aicam_result_t mqtt_service_stop(void)
     }
     
     LOG_SVC_INFO("Stopping MQTT Service...");
+    g_mqtt_service.running = AICAM_FALSE;
     
-    // Stop connection task
+    // Stop connection task cooperatively via stop event (never force-kill mid-lwIP call)
     if (g_mqtt_service.connect_task_handle != NULL) {
+        osThreadId_t task = g_mqtt_service.connect_task_handle;
         g_mqtt_service.connect_task_running = AICAM_FALSE;
-        osThreadTerminate(g_mqtt_service.connect_task_handle);
         g_mqtt_service.connect_task_handle = NULL;
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_TRUE);
+        if (task != osThreadGetId()) {
+            uint32_t wait_start = osKernelGetTickCount();
+            aicam_bool_t exited = AICAM_FALSE;
+            while ((osKernelGetTickCount() - wait_start) < 5000U) {
+                osThreadState_t st = osThreadGetState(task);
+                if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                    exited = AICAM_TRUE;
+                    break;
+                }
+                osDelay(10);
+            }
+            if (!exited) {
+                LOG_SVC_ERROR("MQTT connection task did not exit within 5000ms, force-terminating");
+            }
+            osThreadTerminate(task);
+        }
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE);
         LOG_SVC_INFO("MQTT connection task stopped");
     }
     
@@ -4329,10 +4350,14 @@ static void mqtt_connect_task(void *argument)
     
     int retry_count = 5;
     while (g_mqtt_service.connect_task_running && g_mqtt_service.running && retry_count > 0) {
-        // Wait for STA to be ready (with timeout to allow periodic check)
-        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, osWaitForever);
+        // Pure event wait: wakes in 0ms on STA ready OR on mqtt_service_stop()
+        aicam_result_t result = service_wait_for_ready(
+            SERVICE_READY_STA | SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, osWaitForever);
+        if (!g_mqtt_service.connect_task_running || !g_mqtt_service.running) {
+            break;
+        }
         
-        if (result == AICAM_OK) {
+        if (result == AICAM_OK && service_is_ready(SERVICE_READY_STA, AICAM_TRUE)) {
             // STA is connected, check if MQTT should connect
             if (strcmp(g_mqtt_service.config.base_config.base.hostname, "mqtt.example.com") != 0) {
                 // Valid hostname configured
@@ -4340,25 +4365,25 @@ static void mqtt_connect_task(void *argument)
                     if (!mqtt_runtime_certs_ready(&g_mqtt_service.config.base_config)) {
                         LOG_SVC_WARN("STA up but MQTT certs incomplete; not connecting (fix via web)");
                         /* Do not burn the finite retry budget on a config gap. */
-                        osDelay(5000);
+                        (void)service_wait_event_quiet(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, 5000);
                         continue;
                     }
                     LOG_SVC_INFO("STA connected, attempting MQTT connection...");
-                    aicam_result_t result = mqtt_service_connect();
-                    if (result != AICAM_OK) {
-                        LOG_SVC_WARN("MQTT connection failed: %d, will retry when STA reconnects", result);
+                    aicam_result_t conn_res = mqtt_service_connect();
+                    if (conn_res != AICAM_OK) {
+                        LOG_SVC_WARN("MQTT connection failed: %d, will retry when STA reconnects", conn_res);
                     } else {
                         LOG_SVC_INFO("MQTT connection successful");
                     }
                 }
             }
             
-            // Wait longer when connected to avoid busy loop
-            osDelay(5000);
+            // Event-interruptible 5s wait: zero periodic wakeups, wakes in 0ms on stop
+            (void)service_wait_event_quiet(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, 5000);
             retry_count--;
         } else {
-            // STA not ready, wait a bit and check again
-            osDelay(500);
+            // Fallback only if service event group is unavailable
+            osDelay(100);
         }
     }
     

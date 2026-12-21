@@ -118,6 +118,7 @@ static void ws_stream_broadcast_packet(const void *packet, size_t packet_size);
 static void ws_stream_send_ping_to_clients(void);
 static void ws_stream_check_pong_timeout(void);
 static aicam_bool_t ws_stream_is_client_alive(websocket_client_t *client);
+static void ws_frame_fifo_clear_locked(void);
 static uint8_t websocket_stack[1024 * 8] ALIGN_32 IN_PSRAM;
 
 // Video Hub callback functions
@@ -308,18 +309,37 @@ aicam_result_t websocket_stream_server_stop(void) {
     
     osMutexAcquire(g_websocket_server.mutex, osWaitForever);
     
-    if (!g_websocket_server.is_running) {
+    if (!g_websocket_server.is_running && g_websocket_server.server_task_id == NULL) {
         osMutexRelease(g_websocket_server.mutex);
         return AICAM_OK;
     }
     
     g_websocket_server.is_running = AICAM_FALSE;
+    osThreadId_t task = g_websocket_server.server_task_id;
+    g_websocket_server.server_task_id = NULL;
     
     osMutexRelease(g_websocket_server.mutex);
     
-    if (g_websocket_server.server_task_id) {
-        osThreadTerminate(g_websocket_server.server_task_id);
-        g_websocket_server.server_task_id = NULL;
+    if (task && task != osThreadGetId()) {
+        /* Wait cooperatively for ws_stream_server_task to exit mg_mgr_poll(20)
+         * and close all Mongoose sockets cleanly. Calling osThreadTerminate()
+         * immediately can kill the task mid-tcp_output() while holding
+         * lock_tcpip_core, leaving conn->state == NETCONN_WRITE with
+         * offset == len (triggers api_msg.c:1659 on next poll_tcp/sent_tcp). */
+        uint32_t wait_start = osKernelGetTickCount();
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - wait_start) < 2000U) {
+            osThreadState_t st = osThreadGetState(task);
+            if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                exited = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("WebSocket server task did not exit within 2000ms, force-terminating");
+        }
+        osThreadTerminate(task);
     }
     
     LOG_SVC_INFO("WebSocket server stopped");
@@ -522,12 +542,14 @@ static void ws_stream_server_task(void *argument) {
     if (mg_http_listen(&g_websocket_server.mgr, url, ws_stream_event_handler, NULL) == NULL) {
         LOG_SVC_ERROR("Failed to start WebSocket server");
         g_websocket_server.is_running = AICAM_FALSE;
+        mg_mgr_free(&g_websocket_server.mgr);
         return;
     }
 
     if (mg_wakeup_init(&g_websocket_server.mgr) == false) {
         LOG_SVC_ERROR("Failed to initialize wakeup");
         g_websocket_server.is_running = AICAM_FALSE;
+        mg_mgr_free(&g_websocket_server.mgr);
         return;
     }
 
@@ -552,6 +574,30 @@ static void ws_stream_server_task(void *argument) {
                 ws_stream_check_pong_timeout();
             }
         }
+    }
+
+    /* Owner thread shuts down all Mongoose sockets and frees the manager
+     * cleanly before exiting so no active TCP PCB is left orphaned. */
+    for (struct mg_connection *c = g_websocket_server.mgr.conns; c != NULL; c = c->next) {
+        c->is_closing = 1;
+    }
+    mg_mgr_poll(&g_websocket_server.mgr, 0);
+    mg_mgr_free(&g_websocket_server.mgr);
+
+    /* Clear client table and release any queued heap frames */
+    if (g_websocket_server.mutex) {
+        osMutexAcquire(g_websocket_server.mutex, osWaitForever);
+        if (g_websocket_server.clients) {
+            for (uint32_t i = 0; i < g_websocket_server.config.max_clients; i++) {
+                g_websocket_server.clients[i].is_active = AICAM_FALSE;
+                g_websocket_server.clients[i].conn = NULL;
+                g_websocket_server.clients[i].ever_synced = AICAM_FALSE;
+                g_websocket_server.clients[i].pending_reset_close = AICAM_FALSE;
+            }
+        }
+        g_websocket_server.client_count = 0;
+        ws_frame_fifo_clear_locked();
+        osMutexRelease(g_websocket_server.mutex);
     }
 }
 
@@ -581,6 +627,24 @@ static struct {
 static uint32_t s_ws_fifo_head = 0, s_ws_fifo_tail = 0, s_ws_fifo_count = 0;
 static aicam_bool_t s_ws_fifo_skip_until_key = AICAM_FALSE;
 static uint32_t s_ws_fifo_drops = 0;
+
+/* Clear queued frames (caller must hold g_websocket_server.mutex). */
+static void ws_frame_fifo_clear_locked(void)
+{
+    while (s_ws_fifo_count > 0) {
+        if (s_ws_fifo_meta[s_ws_fifo_tail].is_heap && s_ws_fifo_meta[s_ws_fifo_tail].data) {
+            hal_mem_free(s_ws_fifo_meta[s_ws_fifo_tail].data);
+        }
+        s_ws_fifo_meta[s_ws_fifo_tail].data = NULL;
+        s_ws_fifo_meta[s_ws_fifo_tail].size = 0;
+        s_ws_fifo_meta[s_ws_fifo_tail].is_heap = 0;
+        s_ws_fifo_tail = (s_ws_fifo_tail + 1) % WS_FIFO_SLOTS;
+        s_ws_fifo_count--;
+    }
+    s_ws_fifo_head = 0;
+    s_ws_fifo_tail = 0;
+    s_ws_fifo_skip_until_key = AICAM_FALSE;
+}
 
 /* Producer (encoder task, g_websocket_server.mutex already held). */
 static void ws_frame_fifo_push(const void *packet, size_t size)

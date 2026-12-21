@@ -83,30 +83,28 @@ static void web_server_event_handler(struct mg_connection *c, int ev, void *ev_d
 static void web_server_task_function(void* argument)
 {
     (void)argument;
-    /* Build listening address */
-    char listen_addr[64];
-    #if IS_HTTPS
-    g_web_server.config.port = HTTPS_PORT;
-    snprintf(listen_addr, sizeof(listen_addr), "https://0.0.0.0:%d", g_web_server.config.port);
-    #else
-    snprintf(listen_addr, sizeof(listen_addr), "http://0.0.0.0:%d", g_web_server.config.port);
-    #endif
-    
-    /* Create listening connection */
-    g_web_server.listener = mg_http_listen(&g_web_server.mgr, listen_addr, web_server_event_handler, &g_web_server);
-    if (!g_web_server.listener) {
-        LOG_SVC_ERROR("[WEB_SERVER] Failed to create listening connection");
-        g_web_server.running = AICAM_FALSE;
-        if (s_ap_timer_wake_sem != NULL) {
-            osSemaphoreRelease(s_ap_timer_wake_sem);
-        }
-        return;
-    }
-
     while (g_web_server.running)
     {
         mg_mgr_poll(&g_web_server.mgr, 10);
     }
+    /* Brief drain pass (<= 50 ms) so an in-flight response such as
+     * POST /api/v1/system/sleep flushes to the peer before closing sockets. */
+    for (int i = 0; i < 5; i++) {
+        aicam_bool_t pending = AICAM_FALSE;
+        for (struct mg_connection *c = g_web_server.mgr.conns; c != NULL; c = c->next) {
+            if (!c->is_listening && c->send.len > 0) {
+                pending = AICAM_TRUE;
+                break;
+            }
+        }
+        if (!pending) break;
+        mg_mgr_poll(&g_web_server.mgr, 10);
+    }
+    for (struct mg_connection *c = g_web_server.mgr.conns; c != NULL; c = c->next) {
+        c->is_closing = 1;
+    }
+    mg_mgr_poll(&g_web_server.mgr, 0);
+    g_web_server.listener = NULL;
 }
 
 static void web_server_ap_sleep_timer_task_function(void* argument)
@@ -272,26 +270,48 @@ static void web_conn_forget(struct mg_connection *c)
         buffer_free(config);
     }
 
+    /* Build listening address and bind before spawning worker threads so a
+     * listen failure is reported synchronously to the caller instead of
+     * leaving the service in a half-started state. */
+    char listen_addr[64];
+    #if IS_HTTPS
+    g_web_server.config.port = HTTPS_PORT;
+    snprintf(listen_addr, sizeof(listen_addr), "https://0.0.0.0:%d", g_web_server.config.port);
+    #else
+    snprintf(listen_addr, sizeof(listen_addr), "http://0.0.0.0:%d", g_web_server.config.port);
+    #endif
+
+    g_web_server.listener = mg_http_listen(&g_web_server.mgr, listen_addr, web_server_event_handler, &g_web_server);
+    if (!g_web_server.listener) {
+        LOG_SVC_ERROR("[WEB_SERVER] Failed to create listening connection");
+        return AICAM_ERROR_SERVICE_INIT;
+    }
+
     if (s_ap_timer_wake_sem == NULL) {
         s_ap_timer_wake_sem = osSemaphoreNew(1, 0, NULL);
+    } else {
+        /* Drain any stale wake token left by a prior http_server_stop(). */
+        while (osSemaphoreAcquire(s_ap_timer_wake_sem, 0) == osOK) {}
     }
 
     /* Mark running before spawning worker threads so web_server_ap_sleep_timer
-     * cannot observe running == FALSE and exit immediately if scheduled before
-     * mg_http_listen() finishes in web_server_task_function. */
+     * cannot observe running == FALSE and exit immediately. */
     g_web_server.running = AICAM_TRUE;
 
     LOG_SVC_INFO("[WEB_SERVER] Starting web server task...\r\n");
     g_web_server.server_thread = osThreadNew(web_server_task_function, NULL, &web_server_task_attributes);
     if (!g_web_server.server_thread) {
         g_web_server.running = AICAM_FALSE;
+        g_web_server.listener->is_closing = 1;
+        mg_mgr_poll(&g_web_server.mgr, 0);
+        g_web_server.listener = NULL;
         return AICAM_ERROR_SERVICE_INIT;
     }
 
     LOG_SVC_INFO("[WEB_SERVER] Starting AP timer task...\r\n");
     g_web_server.ap_sleep_timer_thread = osThreadNew(web_server_ap_sleep_timer_task_function, NULL, &web_server_ap_sleep_timer_task_attributes);
     if (!g_web_server.ap_sleep_timer_thread) {
-        g_web_server.running = AICAM_FALSE;
+        (void)http_server_stop();
         return AICAM_ERROR_SERVICE_INIT;
     }
 
@@ -322,7 +342,48 @@ static void web_conn_forget(struct mg_connection *c)
      if (s_ap_timer_wake_sem != NULL) {
          osSemaphoreRelease(s_ap_timer_wake_sem);
      }
- 
+
+     /* Wait cooperatively for both threads to finish mg_mgr_poll() and close
+      * sockets before returning (e.g. before sleep tears down netifs). */
+     osThreadId_t self = osThreadGetId();
+     osThreadId_t srv = g_web_server.server_thread;
+     osThreadId_t tmr = g_web_server.ap_sleep_timer_thread;
+     g_web_server.server_thread = NULL;
+     g_web_server.ap_sleep_timer_thread = NULL;
+
+     if (srv != NULL && srv != self) {
+         uint32_t t0 = osKernelGetTickCount();
+         aicam_bool_t exited = AICAM_FALSE;
+         while ((osKernelGetTickCount() - t0) < 1500U) {
+             osThreadState_t st = osThreadGetState(srv);
+             if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                 exited = AICAM_TRUE;
+                 break;
+             }
+             osDelay(10);
+         }
+         if (!exited) {
+             LOG_SVC_ERROR("[WEB_SERVER] web_server thread did not exit within 1500ms, force-terminating");
+         }
+         osThreadTerminate(srv);
+     }
+
+     if (tmr != NULL && tmr != self) {
+         uint32_t t0 = osKernelGetTickCount();
+         aicam_bool_t exited = AICAM_FALSE;
+         while ((osKernelGetTickCount() - t0) < 5000U) {
+             osThreadState_t st = osThreadGetState(tmr);
+             if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                 exited = AICAM_TRUE;
+                 break;
+             }
+             osDelay(10);
+         }
+         if (!exited) {
+             LOG_SVC_WARN("[WEB_SERVER] ap_sleep_timer thread did not exit within 5000ms, force-terminating");
+         }
+         osThreadTerminate(tmr);
+     }
  
      return AICAM_OK;
  }
@@ -1552,7 +1613,10 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
             } else {
                 LOG_SVC_ERROR("[WEB_SERVER] Failed to start AP: %d", ret);
-                if (ret == AICAM_ERROR_NOT_SUPPORTED || g_web_server.ap_wake_retries <= 1) {
+                if (ret == AICAM_ERROR_NOT_SUPPORTED ||
+                    ret == (aicam_result_t)SL_STATUS_NOT_SUPPORTED ||
+                    ret == (aicam_result_t)SL_STATUS_INVALID_STATE ||
+                    g_web_server.ap_wake_retries <= 1) {
                     g_web_server.ap_wake_retries = 0;
                     device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
                 } else {
