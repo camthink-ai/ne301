@@ -146,6 +146,35 @@ static void mqtt_control_cmd_handle_message(ms_mqtt_event_data_t *event_data);
 static void mqtt_connect_task(void *argument);
 static ms_mqtt_state_t mqtt_client_get_state_si91x(void);
 
+/* Path recorded but payload missing (e.g. user deleted the flash file) —
+ * service stays up so web can re-upload / retarget; do not dial the broker. */
+static aicam_bool_t mqtt_runtime_certs_ready(const ms_mqtt_config_t *cfg)
+{
+    if (!cfg) {
+        return AICAM_FALSE;
+    }
+    if (cfg->authentication.ca_path && cfg->authentication.ca_path[0] != '\0' &&
+        (cfg->authentication.ca_data == NULL || cfg->authentication.ca_len == 0)) {
+        return AICAM_FALSE;
+    }
+    if (cfg->authentication.client_cert_path && cfg->authentication.client_cert_path[0] != '\0' &&
+        (cfg->authentication.client_cert_data == NULL || cfg->authentication.client_cert_len == 0)) {
+        return AICAM_FALSE;
+    }
+    if (cfg->authentication.client_key_path && cfg->authentication.client_key_path[0] != '\0' &&
+        (cfg->authentication.client_key_data == NULL || cfg->authentication.client_key_len == 0)) {
+        return AICAM_FALSE;
+    }
+    aicam_bool_t has_cc = (cfg->authentication.client_cert_data != NULL &&
+                           cfg->authentication.client_cert_len > 0);
+    aicam_bool_t has_ck = (cfg->authentication.client_key_data != NULL &&
+                           cfg->authentication.client_key_len > 0);
+    if (has_cc != has_ck) {
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+}
+
 
 /* ==================== API Type Management ==================== */
 
@@ -180,7 +209,24 @@ mqtt_api_type_t mqtt_service_get_api_type(void)
  */
 static aicam_result_t mqtt_client_init_ms(const ms_mqtt_config_t *config)
 {
-    g_mqtt_service.mqtt_client.ms_client = ms_mqtt_client_init(config);
+    /* Soft-fail keeps service *_path when the flash file is gone but drops
+     * *_data. ms_mqtt_client_init prefers path and hard-fails on missing
+     * files — strip path only for this call so init can succeed; service
+     * config still has the path so mqtt_runtime_certs_ready() blocks connect. */
+    ms_mqtt_config_t init_cfg = *config;
+    if (init_cfg.authentication.ca_data == NULL || init_cfg.authentication.ca_len == 0) {
+        init_cfg.authentication.ca_path = NULL;
+    }
+    if (init_cfg.authentication.client_cert_data == NULL ||
+        init_cfg.authentication.client_cert_len == 0) {
+        init_cfg.authentication.client_cert_path = NULL;
+    }
+    if (init_cfg.authentication.client_key_data == NULL ||
+        init_cfg.authentication.client_key_len == 0) {
+        init_cfg.authentication.client_key_path = NULL;
+    }
+
+    g_mqtt_service.mqtt_client.ms_client = ms_mqtt_client_init(&init_cfg);
     if (!g_mqtt_service.mqtt_client.ms_client) {
         LOG_SVC_ERROR("Failed to initialize MS MQTT client");
         return AICAM_ERROR;
@@ -844,6 +890,9 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
         strcpy(runtime->authentication.ca_path, persistent->ca_cert_path);
     }
     
+    /* Cert files may be deleted by the user while NVS still records path/len.
+     * Missing files must not fail service init (web cannot fix MQTT otherwise):
+     * keep the path, drop data, and skip auto-connect until restored. */
     if (persistent->ca_cert_len > 0) {
         runtime->authentication.ca_data = (char*)buffer_calloc(1, persistent->ca_cert_len + 1);
         if (!runtime->authentication.ca_data) {
@@ -851,16 +900,18 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
             free_mqtt_config_strings(runtime);
             return AICAM_ERROR_NO_MEMORY;
         }
-        //get data from file
         void *fd = disk_file_fopen(FS_FLASH, persistent->ca_cert_path, "r");
         if (fd == NULL) {
-            LOG_CORE_ERROR("Failed to open ca file: %s", persistent->ca_cert_path);
-            free_mqtt_config_strings(runtime);
-            return AICAM_ERROR_NO_MEMORY;
+            LOG_CORE_WARN("CA file missing: %s (MQTT will not connect until restored)",
+                          persistent->ca_cert_path);
+            buffer_free(runtime->authentication.ca_data);
+            runtime->authentication.ca_data = NULL;
+            runtime->authentication.ca_len = 0;
+        } else {
+            disk_file_fread(FS_FLASH, fd, runtime->authentication.ca_data, persistent->ca_cert_len);
+            disk_file_fclose(FS_FLASH, fd);
+            runtime->authentication.ca_len = persistent->ca_cert_len;
         }
-        disk_file_fread(FS_FLASH, fd, runtime->authentication.ca_data, persistent->ca_cert_len);
-        disk_file_fclose(FS_FLASH, fd);
-        runtime->authentication.ca_len = persistent->ca_cert_len;
     }
     
     // SSL/TLS - Client certificate
@@ -881,16 +932,18 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
             free_mqtt_config_strings(runtime);
             return AICAM_ERROR_NO_MEMORY;
         }
-        //get data from file
         void *fd = disk_file_fopen(FS_FLASH, persistent->client_cert_path, "r");
         if (fd == NULL) {
-            LOG_CORE_ERROR("Failed to open client cert file: %s", persistent->client_cert_path);
-            free_mqtt_config_strings(runtime);
-            return AICAM_ERROR_NO_MEMORY;
+            LOG_CORE_WARN("Client cert file missing: %s (MQTT will not connect until restored)",
+                          persistent->client_cert_path);
+            buffer_free(runtime->authentication.client_cert_data);
+            runtime->authentication.client_cert_data = NULL;
+            runtime->authentication.client_cert_len = 0;
+        } else {
+            disk_file_fread(FS_FLASH, fd, runtime->authentication.client_cert_data, persistent->client_cert_len);
+            disk_file_fclose(FS_FLASH, fd);
+            runtime->authentication.client_cert_len = persistent->client_cert_len;
         }
-        disk_file_fread(FS_FLASH, fd, runtime->authentication.client_cert_data, persistent->client_cert_len);
-        disk_file_fclose(FS_FLASH, fd);
-        runtime->authentication.client_cert_len = persistent->client_cert_len;
     }
     
     // SSL/TLS - Client key
@@ -911,16 +964,18 @@ static aicam_result_t mqtt_base_config_persistent_to_runtime(
             free_mqtt_config_strings(runtime);
             return AICAM_ERROR_NO_MEMORY;
         }
-        //get data from file
         void *fd = disk_file_fopen(FS_FLASH, persistent->client_key_path, "r");
         if (fd == NULL) {
-            LOG_CORE_ERROR("Failed to open client key file: %s", persistent->client_key_path);
-            free_mqtt_config_strings(runtime);
-            return AICAM_ERROR_NO_MEMORY;
+            LOG_CORE_WARN("Client key file missing: %s (MQTT will not connect until restored)",
+                          persistent->client_key_path);
+            buffer_free(runtime->authentication.client_key_data);
+            runtime->authentication.client_key_data = NULL;
+            runtime->authentication.client_key_len = 0;
+        } else {
+            disk_file_fread(FS_FLASH, fd, runtime->authentication.client_key_data, persistent->client_key_len);
+            disk_file_fclose(FS_FLASH, fd);
+            runtime->authentication.client_key_len = persistent->client_key_len;
         }
-        disk_file_fread(FS_FLASH, fd, runtime->authentication.client_key_data, persistent->client_key_len);
-        disk_file_fclose(FS_FLASH, fd);
-        runtime->authentication.client_key_len = persistent->client_key_len;
     }
     
     runtime->authentication.is_verify_hostname = persistent->verify_hostname;
@@ -1315,6 +1370,10 @@ aicam_result_t mqtt_service_start(void)
             return result;
         }
         result = mqtt_service_connect();
+        if (result == AICAM_ERROR_CONFIG) {
+            LOG_SVC_WARN("MQTT started without connecting (TLS material incomplete)");
+            return AICAM_OK;
+        }
         if (result != AICAM_OK) {
             LOG_SVC_ERROR("Failed to connect to MQTT broker: %d", result);
             return result;
@@ -1329,13 +1388,15 @@ aicam_result_t mqtt_service_start(void)
             .stack_mem = mqtt_connect_task_stack,
             .stack_size = sizeof(mqtt_connect_task_stack),
         };
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE);
+        g_mqtt_service.connect_task_running = AICAM_TRUE;
         g_mqtt_service.connect_task_handle = osThreadNew(mqtt_connect_task, NULL, &mqtt_connect_task_attributes);
         if (g_mqtt_service.connect_task_handle == NULL) {
             LOG_SVC_ERROR("Failed to create MQTT connection task");
+            g_mqtt_service.connect_task_running = AICAM_FALSE;
             g_mqtt_service.running = AICAM_FALSE;
             return AICAM_ERROR_NO_MEMORY;
         }
-        g_mqtt_service.connect_task_running = AICAM_TRUE;
         LOG_SVC_INFO("MQTT connection task created");
     }
 
@@ -1355,12 +1416,31 @@ aicam_result_t mqtt_service_stop(void)
     }
     
     LOG_SVC_INFO("Stopping MQTT Service...");
+    g_mqtt_service.running = AICAM_FALSE;
     
-    // Stop connection task
+    // Stop connection task cooperatively via stop event (never force-kill mid-lwIP call)
     if (g_mqtt_service.connect_task_handle != NULL) {
+        osThreadId_t task = g_mqtt_service.connect_task_handle;
         g_mqtt_service.connect_task_running = AICAM_FALSE;
-        osThreadTerminate(g_mqtt_service.connect_task_handle);
         g_mqtt_service.connect_task_handle = NULL;
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_TRUE);
+        if (task != osThreadGetId()) {
+            uint32_t wait_start = osKernelGetTickCount();
+            aicam_bool_t exited = AICAM_FALSE;
+            while ((osKernelGetTickCount() - wait_start) < 5000U) {
+                osThreadState_t st = osThreadGetState(task);
+                if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                    exited = AICAM_TRUE;
+                    break;
+                }
+                osDelay(10);
+            }
+            if (!exited) {
+                LOG_SVC_ERROR("MQTT connection task did not exit within 5000ms, force-terminating");
+            }
+            osThreadTerminate(task);
+        }
+        (void)service_set_event_flags(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE);
         LOG_SVC_INFO("MQTT connection task stopped");
     }
     
@@ -1486,6 +1566,11 @@ aicam_result_t mqtt_service_connect(void)
     if (!g_mqtt_service.initialized || !g_mqtt_service.running) {
         LOG_SVC_ERROR("MQTT service is not initialized or running");
         return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    if (!mqtt_runtime_certs_ready(&g_mqtt_service.config.base_config)) {
+        LOG_SVC_WARN("MQTT TLS material incomplete (missing CA/client cert/key file); skip connect");
+        return AICAM_ERROR_CONFIG;
     }
     
     // Check client initialization based on API type
@@ -2478,8 +2563,13 @@ aicam_result_t mqtt_service_wait_for_event(ms_mqtt_event_id_t event_id, aicam_bo
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
-    if(g_mqtt_service.config.data_report_qos == 0){
-        //if qos is 0, just wait for timeout
+    if (event_id == MQTT_EVENT_CONNECTED && mqtt_service_is_connected()) {
+        return AICAM_OK;
+    }
+
+    if (event_id == MQTT_EVENT_PUBLISHED &&
+        g_mqtt_service.config.data_report_qos == 0) {
+        // QoS 0 has no PUBACK; brief delay for socket flush
         osDelay(2000);
         return AICAM_OK;
     }
@@ -3317,6 +3407,8 @@ aicam_result_t mqtt_service_generate_image_id(char *image_id, const char *prefix
 
 /**
  * @brief Initialize mqtt_ai_result_t structure
+ * @details Deep-copies nn_result so MQTT/serialize paths own a frozen snapshot
+ *          and cannot race the live postprocess buffer.
  */
 aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
                                         const nn_result_t *nn_result,
@@ -3345,9 +3437,12 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
     
     mqtt_result->inference_time_ms = inference_time_ms;
     
-    // Copy AI result if provided
+    /* Deep-copy AI result so detect pointers are owned by mqtt_result */
     if (nn_result) {
-        memcpy(&mqtt_result->ai_result, nn_result, sizeof(nn_result_t));
+        if (nn_result_deep_copy(&mqtt_result->ai_result, nn_result) != 0) {
+            memset(mqtt_result, 0, sizeof(*mqtt_result));
+            return AICAM_ERROR_NO_MEMORY;
+        }
     }
     
     // Get thresholds from nn module
@@ -3358,6 +3453,15 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
     mqtt_result->nms_threshold = nms_threshold;
     
     return AICAM_OK;
+}
+
+void mqtt_service_release_ai_result(mqtt_ai_result_t *mqtt_result)
+{
+    if (!mqtt_result) {
+        return;
+    }
+    nn_result_release(&mqtt_result->ai_result);
+    memset(mqtt_result, 0, sizeof(*mqtt_result));
 }
 
 /**
@@ -4037,7 +4141,8 @@ aicam_result_t mqtt_service_execute_control_cmd(const mqtt_control_cmd_t *cmd)
                 cmd->params.capture.enable_ai,
                 cmd->params.capture.chunk_size,
                 cmd->params.capture.store_to_sd,
-                AICAM_CAPTURE_TRIGGER_REMOTE
+                AICAM_CAPTURE_TRIGGER_REMOTE,
+                NULL
             );
             
             if (result != AICAM_OK) {
@@ -4245,30 +4350,40 @@ static void mqtt_connect_task(void *argument)
     
     int retry_count = 5;
     while (g_mqtt_service.connect_task_running && g_mqtt_service.running && retry_count > 0) {
-        // Wait for STA to be ready (with timeout to allow periodic check)
-        aicam_result_t result = service_wait_for_ready(SERVICE_READY_STA, AICAM_TRUE, osWaitForever);
+        // Pure event wait: wakes in 0ms on STA ready OR on mqtt_service_stop()
+        aicam_result_t result = service_wait_for_ready(
+            SERVICE_READY_STA | SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, osWaitForever);
+        if (!g_mqtt_service.connect_task_running || !g_mqtt_service.running) {
+            break;
+        }
         
-        if (result == AICAM_OK) {
+        if (result == AICAM_OK && service_is_ready(SERVICE_READY_STA, AICAM_TRUE)) {
             // STA is connected, check if MQTT should connect
             if (strcmp(g_mqtt_service.config.base_config.base.hostname, "mqtt.example.com") != 0) {
                 // Valid hostname configured
                 if (mqtt_service_is_connected() == AICAM_FALSE) {
+                    if (!mqtt_runtime_certs_ready(&g_mqtt_service.config.base_config)) {
+                        LOG_SVC_WARN("STA up but MQTT certs incomplete; not connecting (fix via web)");
+                        /* Do not burn the finite retry budget on a config gap. */
+                        (void)service_wait_event_quiet(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, 5000);
+                        continue;
+                    }
                     LOG_SVC_INFO("STA connected, attempting MQTT connection...");
-                    aicam_result_t result = mqtt_service_connect();
-                    if (result != AICAM_OK) {
-                        LOG_SVC_WARN("MQTT connection failed: %d, will retry when STA reconnects", result);
+                    aicam_result_t conn_res = mqtt_service_connect();
+                    if (conn_res != AICAM_OK) {
+                        LOG_SVC_WARN("MQTT connection failed: %d, will retry when STA reconnects", conn_res);
                     } else {
                         LOG_SVC_INFO("MQTT connection successful");
                     }
                 }
             }
             
-            // Wait longer when connected to avoid busy loop
-            osDelay(5000);
+            // Event-interruptible 5s wait: zero periodic wakeups, wakes in 0ms on stop
+            (void)service_wait_event_quiet(SERVICE_EVENT_MQTT_STOP, AICAM_FALSE, 5000);
             retry_count--;
         } else {
-            // STA not ready, wait a bit and check again
-            osDelay(500);
+            // Fallback only if service event group is unavailable
+            osDelay(100);
         }
     }
     

@@ -52,6 +52,15 @@ typedef struct {
      * jmuxer never sets readyToDecode and silently drops every frame (black
      * screen + loading loop after each watchdog reconnect). */
     aicam_bool_t sps_synced;
+    /* TRUE once at least one join-sync frame has been sent to this client.
+     * Fresh clients have not initialized an MSE decoder against an older
+     * parameter set yet, so the initial SPS/PPS of a newly started encoder
+     * session must not kick them with 4001 stream-reset. */
+    aicam_bool_t ever_synced;
+    /* Set from Video Hub callback thread on SPS/PPS session reset; drained by
+     * ws_stream_server_task so mg_ws_send() is only ever called on the
+     * Mongoose owner thread. */
+    aicam_bool_t pending_reset_close;
 } websocket_client_t;
 
 /**
@@ -109,7 +118,8 @@ static void ws_stream_broadcast_packet(const void *packet, size_t packet_size);
 static void ws_stream_send_ping_to_clients(void);
 static void ws_stream_check_pong_timeout(void);
 static aicam_bool_t ws_stream_is_client_alive(websocket_client_t *client);
-static uint8_t websocket_stack[1024 * 4] ALIGN_32 IN_PSRAM;
+static void ws_frame_fifo_clear_locked(void);
+static uint8_t websocket_stack[1024 * 8] ALIGN_32 IN_PSRAM;
 
 // Video Hub callback functions
 static aicam_result_t ws_stream_on_hub_frame(const video_hub_frame_t *frame, void *user_data);
@@ -177,7 +187,7 @@ void websocket_stream_get_default_config(websocket_stream_config_t *config) {
     config->stream_path[sizeof(config->stream_path) - 1] = '\0';
     
     config->task_priority = (uint32_t)osPriorityRealtime;
-    config->task_stack_size = 4096;
+    config->task_stack_size = 8192;
     config->ping_interval_ms = 30000;     // 30 seconds ping interval (less aggressive)
     config->pong_timeout_ms = 10000;      // 10 seconds pong timeout (more tolerant)
 }
@@ -299,18 +309,37 @@ aicam_result_t websocket_stream_server_stop(void) {
     
     osMutexAcquire(g_websocket_server.mutex, osWaitForever);
     
-    if (!g_websocket_server.is_running) {
+    if (!g_websocket_server.is_running && g_websocket_server.server_task_id == NULL) {
         osMutexRelease(g_websocket_server.mutex);
         return AICAM_OK;
     }
     
     g_websocket_server.is_running = AICAM_FALSE;
+    osThreadId_t task = g_websocket_server.server_task_id;
+    g_websocket_server.server_task_id = NULL;
     
     osMutexRelease(g_websocket_server.mutex);
     
-    if (g_websocket_server.server_task_id) {
-        osThreadTerminate(g_websocket_server.server_task_id);
-        g_websocket_server.server_task_id = NULL;
+    if (task && task != osThreadGetId()) {
+        /* Wait cooperatively for ws_stream_server_task to exit mg_mgr_poll(20)
+         * and close all Mongoose sockets cleanly. Calling osThreadTerminate()
+         * immediately can kill the task mid-tcp_output() while holding
+         * lock_tcpip_core, leaving conn->state == NETCONN_WRITE with
+         * offset == len (triggers api_msg.c:1659 on next poll_tcp/sent_tcp). */
+        uint32_t wait_start = osKernelGetTickCount();
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - wait_start) < 2000U) {
+            osThreadState_t st = osThreadGetState(task);
+            if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                exited = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("WebSocket server task did not exit within 2000ms, force-terminating");
+        }
+        osThreadTerminate(task);
     }
     
     LOG_SVC_INFO("WebSocket server stopped");
@@ -513,12 +542,14 @@ static void ws_stream_server_task(void *argument) {
     if (mg_http_listen(&g_websocket_server.mgr, url, ws_stream_event_handler, NULL) == NULL) {
         LOG_SVC_ERROR("Failed to start WebSocket server");
         g_websocket_server.is_running = AICAM_FALSE;
+        mg_mgr_free(&g_websocket_server.mgr);
         return;
     }
 
     if (mg_wakeup_init(&g_websocket_server.mgr) == false) {
         LOG_SVC_ERROR("Failed to initialize wakeup");
         g_websocket_server.is_running = AICAM_FALSE;
+        mg_mgr_free(&g_websocket_server.mgr);
         return;
     }
 
@@ -543,6 +574,30 @@ static void ws_stream_server_task(void *argument) {
                 ws_stream_check_pong_timeout();
             }
         }
+    }
+
+    /* Owner thread shuts down all Mongoose sockets and frees the manager
+     * cleanly before exiting so no active TCP PCB is left orphaned. */
+    for (struct mg_connection *c = g_websocket_server.mgr.conns; c != NULL; c = c->next) {
+        c->is_closing = 1;
+    }
+    mg_mgr_poll(&g_websocket_server.mgr, 0);
+    mg_mgr_free(&g_websocket_server.mgr);
+
+    /* Clear client table and release any queued heap frames */
+    if (g_websocket_server.mutex) {
+        osMutexAcquire(g_websocket_server.mutex, osWaitForever);
+        if (g_websocket_server.clients) {
+            for (uint32_t i = 0; i < g_websocket_server.config.max_clients; i++) {
+                g_websocket_server.clients[i].is_active = AICAM_FALSE;
+                g_websocket_server.clients[i].conn = NULL;
+                g_websocket_server.clients[i].ever_synced = AICAM_FALSE;
+                g_websocket_server.clients[i].pending_reset_close = AICAM_FALSE;
+            }
+        }
+        g_websocket_server.client_count = 0;
+        ws_frame_fifo_clear_locked();
+        osMutexRelease(g_websocket_server.mutex);
     }
 }
 
@@ -572,6 +627,24 @@ static struct {
 static uint32_t s_ws_fifo_head = 0, s_ws_fifo_tail = 0, s_ws_fifo_count = 0;
 static aicam_bool_t s_ws_fifo_skip_until_key = AICAM_FALSE;
 static uint32_t s_ws_fifo_drops = 0;
+
+/* Clear queued frames (caller must hold g_websocket_server.mutex). */
+static void ws_frame_fifo_clear_locked(void)
+{
+    while (s_ws_fifo_count > 0) {
+        if (s_ws_fifo_meta[s_ws_fifo_tail].is_heap && s_ws_fifo_meta[s_ws_fifo_tail].data) {
+            hal_mem_free(s_ws_fifo_meta[s_ws_fifo_tail].data);
+        }
+        s_ws_fifo_meta[s_ws_fifo_tail].data = NULL;
+        s_ws_fifo_meta[s_ws_fifo_tail].size = 0;
+        s_ws_fifo_meta[s_ws_fifo_tail].is_heap = 0;
+        s_ws_fifo_tail = (s_ws_fifo_tail + 1) % WS_FIFO_SLOTS;
+        s_ws_fifo_count--;
+    }
+    s_ws_fifo_head = 0;
+    s_ws_fifo_tail = 0;
+    s_ws_fifo_skip_until_key = AICAM_FALSE;
+}
 
 /* Producer (encoder task, g_websocket_server.mutex already held). */
 static void ws_frame_fifo_push(const void *packet, size_t size)
@@ -687,6 +760,19 @@ static void ws_frame_fifo_drain(void)
         aicam_bool_t join_built = AICAM_FALSE;
 
         osMutexAcquire(g_websocket_server.mutex, osWaitForever);
+        /* Process deferred stream-reset closes on the Mongoose owner thread
+         * before draining frames (and even if the FIFO is currently empty). */
+        for (uint32_t i = 0; i < g_websocket_server.config.max_clients; i++) {
+            websocket_client_t *client = &g_websocket_server.clients[i];
+            if (client->pending_reset_close) {
+                client->pending_reset_close = AICAM_FALSE;
+                if (client->is_active && client->conn && !client->conn->is_closing) {
+                    ws_stream_send_close(client->conn, 4001, "stream-reset");
+                    WS_LOG("[WS] sps-reset close id=%lu client=%u (encoder session changed)",
+                           (unsigned long) client->conn->id, client->client_id);
+                }
+            }
+        }
         if (s_ws_fifo_count == 0) {
             osMutexRelease(g_websocket_server.mutex);
             return;
@@ -703,6 +789,7 @@ static void ws_frame_fifo_drain(void)
             if (!(client->is_active &&
                   conn &&
                   !conn->is_closing &&
+                  !conn->is_draining &&
                   ws_stream_is_client_alive(client))) {
                 continue;
             }
@@ -713,7 +800,7 @@ static void ws_frame_fifo_drain(void)
              * MG_ERROR at frame rate. Drop frames for a stalled client
              * instead of buffering past one max frame. */
             if (conn->send.len >= WS_SEND_BUF_CAP) {
-                LOG_SVC_WARN("WS send-buffer cap hit (%lu bytes), dropping frame for client %u",
+                LOG_SVC_DEBUG("WS send-buffer cap hit (%lu bytes), dropping frame for client %u",
                              (unsigned long) conn->send.len,
                              client->client_id);
                 continue;
@@ -742,6 +829,7 @@ static void ws_frame_fifo_drain(void)
                 }
                 mg_ws_send(conn, join_buf, join_size, WEBSOCKET_OP_BINARY);
                 client->sps_synced = AICAM_TRUE;
+                client->ever_synced = AICAM_TRUE;
                 WS_LOG("[WS] join-sync id=%lu client=%u frame=%luB (sps+pps+key)",
                        (unsigned long) conn->id, client->client_id,
                        (unsigned long) join_size);
@@ -934,6 +1022,8 @@ static void ws_stream_add_client(struct mg_connection *conn) {
             /* Wait for a keyframe+SPS/PPS join frame before streaming to
              * this client (see ws_frame_fifo_drain). */
             g_websocket_server.clients[i].sps_synced = AICAM_FALSE;
+            g_websocket_server.clients[i].ever_synced = AICAM_FALSE;
+            g_websocket_server.clients[i].pending_reset_close = AICAM_FALSE;
             
             // Store client IP for future identification
             strncpy(g_websocket_server.clients[i].client_ip, client_ip, sizeof(g_websocket_server.clients[i].client_ip) - 1);
@@ -973,6 +1063,8 @@ static void ws_stream_remove_client(struct mg_connection *conn) {
                    (unsigned long) g_websocket_server.client_count - 1);
 
             g_websocket_server.clients[i].is_active = AICAM_FALSE;
+            g_websocket_server.clients[i].ever_synced = AICAM_FALSE;
+            g_websocket_server.clients[i].pending_reset_close = AICAM_FALSE;
             g_websocket_server.clients[i].client_ip[0] = '\0'; // Clear IP
             g_websocket_server.client_count--;
             g_websocket_server.stats.total_disconnections++;
@@ -1031,6 +1123,8 @@ static void ws_stream_cleanup_old_connections(const char *client_ip) {
             
             // Mark as inactive first
             g_websocket_server.clients[i].is_active = AICAM_FALSE;
+            g_websocket_server.clients[i].ever_synced = AICAM_FALSE;
+            g_websocket_server.clients[i].pending_reset_close = AICAM_FALSE;
             g_websocket_server.clients[i].conn = NULL; // Clear connection pointer
             g_websocket_server.client_count--;
             g_websocket_server.stats.total_disconnections++;
@@ -1156,6 +1250,8 @@ static void ws_stream_check_pong_timeout(void) {
                 
                 // Mark as inactive
                 g_websocket_server.clients[i].is_active = AICAM_FALSE;
+                g_websocket_server.clients[i].ever_synced = AICAM_FALSE;
+                g_websocket_server.clients[i].pending_reset_close = AICAM_FALSE;
                 g_websocket_server.clients[i].conn = NULL;
                 g_websocket_server.client_count--;
                 g_websocket_server.stats.total_disconnections++;
@@ -1262,13 +1358,45 @@ static aicam_result_t ws_stream_on_hub_frame(const video_hub_frame_t *frame, voi
 static void ws_stream_on_hub_sps_pps(const video_hub_sps_pps_t *sps_pps, void *user_data)
 {
     (void)user_data;
-    
+
     if (!sps_pps || !sps_pps->sps_data || !sps_pps->pps_data) {
         return;
     }
-    
+
     LOG_SVC_INFO("WebSocket: SPS/PPS received (SPS=%u, PPS=%u bytes)",
                  sps_pps->sps_size, sps_pps->pps_size);
+
+    /* A fresh SPS/PPS means the encoder session restarted, possibly with a
+     * NEW resolution. Already-connected MSE players are initialized against
+     * the old parameter set and cannot switch resolution mid-stream: the
+     * appended samples mismatch the SourceBuffer config, the decode stalls
+     * and the picture freezes on the last old-resolution frame (e.g. stuck
+     * on a 320x320 PIPE2 image after the user switched to 720p). Close the
+     * client connections: the front-end worker auto-reconnects and
+     * re-initializes from the fresh join-sync frame. */
+    osMutexAcquire(g_websocket_server.mutex, osWaitForever);
+    /* Drop in-flight frames from the OLD session still sitting in the fifo:
+     * a late joiner assembled from an old-session keyframe plus the (new)
+     * cached parameter set - or vice versa - produces a mixed join frame the
+     * MSE cannot decode, freezing the picture after a resolution switch. */
+    while (s_ws_fifo_count > 0) {
+        if (s_ws_fifo_meta[s_ws_fifo_tail].is_heap) {
+            hal_mem_free(s_ws_fifo_meta[s_ws_fifo_tail].data);
+        }
+        s_ws_fifo_tail = (s_ws_fifo_tail + 1) % WS_FIFO_SLOTS;
+        s_ws_fifo_count--;
+    }
+    s_ws_fifo_skip_until_key = AICAM_TRUE;
+    for (uint32_t i = 0; i < g_websocket_server.config.max_clients; i++) {
+        websocket_client_t *client = &g_websocket_server.clients[i];
+        if (client->is_active && client->conn && !client->conn->is_closing) {
+            client->sps_synced = AICAM_FALSE;
+            if (client->ever_synced) {
+                client->pending_reset_close = AICAM_TRUE;
+            }
+        }
+    }
+    osMutexRelease(g_websocket_server.mutex);
 }
 
 /**

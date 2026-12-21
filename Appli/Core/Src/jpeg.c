@@ -25,8 +25,8 @@
 /* USER CODE END 0 */
 
 JPEG_HandleTypeDef hjpeg;
-DMA_HandleTypeDef handle_HPDMA1_Channel1;
-DMA_HandleTypeDef handle_HPDMA1_Channel0;
+DMA_HandleTypeDef handle_HPDMA1_Channel13;
+DMA_HandleTypeDef handle_HPDMA1_Channel12;
 
 /* JPEG init function */
 void MX_JPEG_Init(void)
@@ -62,30 +62,32 @@ void HAL_JPEG_MspInit(JPEG_HandleTypeDef* jpegHandle)
     /* JPEG clock enable */
     __HAL_RCC_JPEG_CLK_ENABLE();
 
-    /* JPEG DMA Init */
-    /* HPDMA1_REQUEST_JPEG_TX Init */
-    handle_HPDMA1_Channel1.Instance = HPDMA1_Channel1;
-    handle_HPDMA1_Channel1.Init.Request = HPDMA1_REQUEST_JPEG_TX;
-    handle_HPDMA1_Channel1.Init.BlkHWRequest = DMA_BREQ_SINGLE_BURST;
-    handle_HPDMA1_Channel1.Init.Direction = DMA_PERIPH_TO_MEMORY;
-    handle_HPDMA1_Channel1.Init.SrcInc = DMA_SINC_FIXED;
-    handle_HPDMA1_Channel1.Init.DestInc = DMA_DINC_INCREMENTED;
-    handle_HPDMA1_Channel1.Init.SrcDataWidth = DMA_SRC_DATAWIDTH_WORD;
-    handle_HPDMA1_Channel1.Init.DestDataWidth = DMA_DEST_DATAWIDTH_WORD;
-    handle_HPDMA1_Channel1.Init.Priority = DMA_LOW_PRIORITY_LOW_WEIGHT;
-    handle_HPDMA1_Channel1.Init.SrcBurstLength = 8;
-    handle_HPDMA1_Channel1.Init.DestBurstLength = 8;
-    handle_HPDMA1_Channel1.Init.TransferAllocatedPort = DMA_SRC_ALLOCATED_PORT1|DMA_DEST_ALLOCATED_PORT0;
-    handle_HPDMA1_Channel1.Init.TransferEventMode = DMA_TCEM_BLOCK_TRANSFER;
-    handle_HPDMA1_Channel1.Init.Mode = DMA_NORMAL;
-    if (HAL_DMA_Init(&handle_HPDMA1_Channel1) != HAL_OK)
+    /* JPEG DMA Init (use HPDMA1 Ch12/Ch13 which have 64-byte FIFOs to
+     * accommodate 8-word = 32-byte JPEG bursts without FIFO overflow/stall;
+     * Ch0..Ch11 only have 16-byte FIFOs) */
+    /* HPDMA1_REQUEST_JPEG_TX Init (Output: JPEG->DOR -> Memory) */
+    handle_HPDMA1_Channel13.Instance = HPDMA1_Channel13;
+    handle_HPDMA1_Channel13.Init.Request = HPDMA1_REQUEST_JPEG_TX;
+    handle_HPDMA1_Channel13.Init.BlkHWRequest = DMA_BREQ_SINGLE_BURST;
+    handle_HPDMA1_Channel13.Init.Direction = DMA_PERIPH_TO_MEMORY;
+    handle_HPDMA1_Channel13.Init.SrcInc = DMA_SINC_FIXED;
+    handle_HPDMA1_Channel13.Init.DestInc = DMA_DINC_INCREMENTED;
+    handle_HPDMA1_Channel13.Init.SrcDataWidth = DMA_SRC_DATAWIDTH_WORD;
+    handle_HPDMA1_Channel13.Init.DestDataWidth = DMA_DEST_DATAWIDTH_WORD;
+    handle_HPDMA1_Channel13.Init.Priority = DMA_HIGH_PRIORITY;
+    handle_HPDMA1_Channel13.Init.SrcBurstLength = 8;
+    handle_HPDMA1_Channel13.Init.DestBurstLength = 8;
+    handle_HPDMA1_Channel13.Init.TransferAllocatedPort = DMA_SRC_ALLOCATED_PORT1|DMA_DEST_ALLOCATED_PORT0;
+    handle_HPDMA1_Channel13.Init.TransferEventMode = DMA_TCEM_BLOCK_TRANSFER;
+    handle_HPDMA1_Channel13.Init.Mode = DMA_NORMAL;
+    if (HAL_DMA_Init(&handle_HPDMA1_Channel13) != HAL_OK)
     {
       Error_Handler();
     }
 
-    __HAL_LINKDMA(jpegHandle, hdmaout, handle_HPDMA1_Channel1);
+    __HAL_LINKDMA(jpegHandle, hdmaout, handle_HPDMA1_Channel13);
 
-    if (HAL_DMA_ConfigChannelAttributes(&handle_HPDMA1_Channel1, DMA_CHANNEL_PRIV|DMA_CHANNEL_SEC
+    if (HAL_DMA_ConfigChannelAttributes(&handle_HPDMA1_Channel13, DMA_CHANNEL_PRIV|DMA_CHANNEL_SEC
                               |DMA_CHANNEL_SRC_SEC|DMA_CHANNEL_DEST_SEC) != HAL_OK)
     {
       Error_Handler();
@@ -93,34 +95,34 @@ void HAL_JPEG_MspInit(JPEG_HandleTypeDef* jpegHandle)
 
     IsolationConfiginput.CidFiltering = DMA_ISOLATION_ON;
     IsolationConfiginput.StaticCid = DMA_CHANNEL_STATIC_CID_1;
-    if (HAL_DMA_SetIsolationAttributes(&handle_HPDMA1_Channel1, &IsolationConfiginput) != HAL_OK)
+    if (HAL_DMA_SetIsolationAttributes(&handle_HPDMA1_Channel13, &IsolationConfiginput) != HAL_OK)
     {
       Error_Handler();
     }
 
-    /* HPDMA1_REQUEST_JPEG_RX Init */
-    handle_HPDMA1_Channel0.Instance = HPDMA1_Channel0;
-    handle_HPDMA1_Channel0.Init.Request = HPDMA1_REQUEST_JPEG_RX;
-    handle_HPDMA1_Channel0.Init.BlkHWRequest = DMA_BREQ_SINGLE_BURST;
-    handle_HPDMA1_Channel0.Init.Direction = DMA_MEMORY_TO_PERIPH;
-    handle_HPDMA1_Channel0.Init.SrcInc = DMA_SINC_INCREMENTED;
-    handle_HPDMA1_Channel0.Init.DestInc = DMA_DINC_FIXED;
-    handle_HPDMA1_Channel0.Init.SrcDataWidth = DMA_SRC_DATAWIDTH_WORD;
-    handle_HPDMA1_Channel0.Init.DestDataWidth = DMA_DEST_DATAWIDTH_WORD;
-    handle_HPDMA1_Channel0.Init.Priority = DMA_LOW_PRIORITY_LOW_WEIGHT;
-    handle_HPDMA1_Channel0.Init.SrcBurstLength = 8;
-    handle_HPDMA1_Channel0.Init.DestBurstLength = 8;
-    handle_HPDMA1_Channel0.Init.TransferAllocatedPort = DMA_SRC_ALLOCATED_PORT0|DMA_DEST_ALLOCATED_PORT1;
-    handle_HPDMA1_Channel0.Init.TransferEventMode = DMA_TCEM_BLOCK_TRANSFER;
-    handle_HPDMA1_Channel0.Init.Mode = DMA_NORMAL;
-    if (HAL_DMA_Init(&handle_HPDMA1_Channel0) != HAL_OK)
+    /* HPDMA1_REQUEST_JPEG_RX Init (Input: Memory -> JPEG->DIR) */
+    handle_HPDMA1_Channel12.Instance = HPDMA1_Channel12;
+    handle_HPDMA1_Channel12.Init.Request = HPDMA1_REQUEST_JPEG_RX;
+    handle_HPDMA1_Channel12.Init.BlkHWRequest = DMA_BREQ_SINGLE_BURST;
+    handle_HPDMA1_Channel12.Init.Direction = DMA_MEMORY_TO_PERIPH;
+    handle_HPDMA1_Channel12.Init.SrcInc = DMA_SINC_INCREMENTED;
+    handle_HPDMA1_Channel12.Init.DestInc = DMA_DINC_FIXED;
+    handle_HPDMA1_Channel12.Init.SrcDataWidth = DMA_SRC_DATAWIDTH_WORD;
+    handle_HPDMA1_Channel12.Init.DestDataWidth = DMA_DEST_DATAWIDTH_WORD;
+    handle_HPDMA1_Channel12.Init.Priority = DMA_HIGH_PRIORITY;
+    handle_HPDMA1_Channel12.Init.SrcBurstLength = 8;
+    handle_HPDMA1_Channel12.Init.DestBurstLength = 8;
+    handle_HPDMA1_Channel12.Init.TransferAllocatedPort = DMA_SRC_ALLOCATED_PORT0|DMA_DEST_ALLOCATED_PORT1;
+    handle_HPDMA1_Channel12.Init.TransferEventMode = DMA_TCEM_BLOCK_TRANSFER;
+    handle_HPDMA1_Channel12.Init.Mode = DMA_NORMAL;
+    if (HAL_DMA_Init(&handle_HPDMA1_Channel12) != HAL_OK)
     {
       Error_Handler();
     }
 
-    __HAL_LINKDMA(jpegHandle, hdmain, handle_HPDMA1_Channel0);
+    __HAL_LINKDMA(jpegHandle, hdmain, handle_HPDMA1_Channel12);
 
-    if (HAL_DMA_ConfigChannelAttributes(&handle_HPDMA1_Channel0, DMA_CHANNEL_PRIV|DMA_CHANNEL_SEC
+    if (HAL_DMA_ConfigChannelAttributes(&handle_HPDMA1_Channel12, DMA_CHANNEL_PRIV|DMA_CHANNEL_SEC
                               |DMA_CHANNEL_SRC_SEC|DMA_CHANNEL_DEST_SEC) != HAL_OK)
     {
       Error_Handler();
@@ -128,13 +130,15 @@ void HAL_JPEG_MspInit(JPEG_HandleTypeDef* jpegHandle)
     
     IsolationConfiginput.CidFiltering = DMA_ISOLATION_ON;
     IsolationConfiginput.StaticCid = DMA_CHANNEL_STATIC_CID_1;
-    if (HAL_DMA_SetIsolationAttributes(&handle_HPDMA1_Channel0, &IsolationConfiginput) != HAL_OK)
+    if (HAL_DMA_SetIsolationAttributes(&handle_HPDMA1_Channel12, &IsolationConfiginput) != HAL_OK)
     {
       Error_Handler();
     }
 
-    /* JPEG interrupt Init */
-    HAL_NVIC_SetPriority(JPEG_IRQn, 8, 0);
+    /* JPEG interrupt Init (shares priority 6 with HPDMA1 Ch12/Ch13 so
+     * JPEG_DMAInCpltCallback / JPEG_DMAOutCpltCallback / HAL_JPEG_IRQHandler
+     * never preempt each other's non-atomic RMW on JPEG->CR or EndProcess) */
+    HAL_NVIC_SetPriority(JPEG_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(JPEG_IRQn);
   /* USER CODE BEGIN JPEG_MspInit 1 */
 

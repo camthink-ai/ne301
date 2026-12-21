@@ -8,11 +8,21 @@
 #include "aicam_error.h"
 #include "isp_services.h"
 
-/** ISP IQ preset for built-in tuning profiles (see image_config_t.isp_mode on device side). */
+/**
+ * Built-in ISP IQ presets. Each one is a complete, independent
+ * ISP_IQParamTypeDef table (see isp_param_conf.h) applied verbatim.
+ * Selection for a configured image_config_t.isp_mode is done by
+ * camera_iq_profile_for_mode() - the board variant decides which table a
+ * scene maps to.
+ */
 typedef enum {
-    CAM_IQ_SCENE_INDOOR = 0,
-    CAM_IQ_SCENE_OUTDOOR = 1,
-} cam_iq_scene_t;
+    CAM_IQ_PROFILE_STD_OUTDOOR = 0,     /* standard board: outdoor */
+    CAM_IQ_PROFILE_STD_INDOOR,          /* standard board: indoor */
+    CAM_IQ_PROFILE_IR_DAY_OUTDOOR,      /* IR board: day (color), outdoor */
+    CAM_IQ_PROFILE_IR_DAY_INDOOR,       /* IR board: day (color), indoor */
+    CAM_IQ_PROFILE_IR_NIGHT,            /* IR board: night (IR) */
+    CAM_IQ_PROFILE_COUNT
+} cam_iq_profile_t;
 
 /* Define sensor info */
 #define SENSOR_IMX335_WIDTH 2592
@@ -32,8 +42,8 @@ typedef enum {
 #define SENSOR_OS04C10_FLIP CMW_MIRRORFLIP_NONE
 
 
-#define EXPOSURE_MIN 23000   
-#define EXPOSURE_MAX 33000  
+#define EXPOSURE_MIN 23000
+#define EXPOSURE_MAX 33000
 #define GAIN_MIN     0      
 #define GAIN_MAX     15872   
 
@@ -43,13 +53,8 @@ typedef enum {
 
 #define PIPE1_DEFAULT_WIDTH 1280
 #define PIPE1_DEFAULT_HEIGHT 720
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-#define PIPE1_DEFAULT_FORMAT DCMIPP_PIXEL_PACKER_FORMAT_ARGB8888
-#define PIPE1_DEFAULT_BPP 4
-#else
 #define PIPE1_DEFAULT_FORMAT DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1
 #define PIPE1_DEFAULT_BPP 2
-#endif
 
 #define PIPE2_DEFAULT_WIDTH 224
 #define PIPE2_DEFAULT_HEIGHT 224
@@ -58,11 +63,7 @@ typedef enum {
 #define PIPE2_MAX_WIDTH     480
 #define PIPE2_MAX_HEIGHT    480
 
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
 #define CAPTURE_BUFFER_NB (CAPTURE_DELAY + 2)
-#else
-#define CAPTURE_BUFFER_NB (CAPTURE_DELAY + 2)
-#endif
 #define NN_BUFFER_NB 3
 
 #define CAMERA_CTRL_PIPE1_BIT (1<<1)
@@ -102,7 +103,10 @@ typedef enum {
     CAM_CMD_UNSHARE_PIPE2_BUFFER,
     CAM_CMD_APPLY_ISP_IQ,  // Hot-swap ISP IQ params on a running pipeline
     CAM_CMD_GET_STATE,     // Get camera/pipe run states (camera_state_t)
+    CAM_CMD_IRCUT_SET,     // IR-CUT filter (IR boards): ubuf = const uint8_t*, 0 = day (color), 1 = night (IR)
+    CAM_CMD_IRCUT_GET,     // IR-CUT filter state: ubuf = uint8_t*, 0 = day, 1 = night, 0xFF = unavailable
 } CAM_CMD_E;
+
 
 typedef enum {
     PIPE_STOP    =  0,
@@ -211,23 +215,31 @@ int camera_unregister(void);
 ISP_HandleTypeDef* camera_get_isp_handle(void);
 
 /**
- * @brief Fill ISP IQ parameters for a built-in scene (indoor vs outdoor stock).
- * @param scene CAM_IQ_SCENE_INDOOR applies IQTune contrast + stat region (OS04C10); outdoor uses sensor defaults only.
+ * @brief Resolve the built-in IQ profile for a configured isp_mode on this board.
+ * @param isp_mode IMAGE_ISP_MODE_*: standard board INDOOR -> STD_INDOOR, any
+ *        other mode -> STD_OUTDOOR (CUSTOM is resolved from NVS by the caller);
+ *        IR board NIGHT -> IR_NIGHT, OUTDOOR / INDOOR -> the matching IR day
+ *        profile, AUTO -> the IR day profile selected by day_scene.
+ * @param day_scene Daytime scene for AUTO on the IR board (IMAGE_ISP_MODE_OUTDOOR / INDOOR).
+ * @return The profile to apply.
+ */
+cam_iq_profile_t camera_iq_profile_for_mode(uint32_t isp_mode, uint32_t day_scene);
+
+/**
+ * @brief Fill ISP IQ parameters with a built-in profile, applied verbatim.
+ * @param profile Built-in profile (cam_iq_profile_t). Sensors without
+ *        per-profile tuning (IMX335, VD66GY) always get their single table.
  * @param out_iq Output buffer (must not be NULL).
  */
-void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq);
+void camera_fill_isp_iq_profile(cam_iq_profile_t profile, ISP_IQParamTypeDef *out_iq);
 
 /**
- * @brief Overlay grayscale (BT.601 luma) ISP settings on an IQ profile.
- * @param iq IQ buffer to modify in place.
- * @param grayscale AICAM_TRUE: disable AWB and use luma color matrix; AICAM_FALSE: no change.
+ * @brief Fill ISP IQ parameters for an isp_mode on this board.
+ * @param isp_mode IMAGE_ISP_MODE_* (see camera_iq_profile_for_mode).
+ * @param day_scene Daytime scene for AUTO on the IR board (IMAGE_ISP_MODE_OUTDOOR / INDOOR).
+ * @param out_iq Output buffer (must not be NULL).
  */
-void camera_apply_grayscale_iq(ISP_IQParamTypeDef *iq, aicam_bool_t grayscale);
-
-/**
- * @brief Reserved: PIPE1 stays RGB565; grayscale is ISP-only (see camera_apply_grayscale_iq).
- */
-void camera_configure_pipe1_grayscale(pipe_params_t *pipe1, aicam_bool_t grayscale);
+void camera_fill_isp_iq_for_mode(uint32_t isp_mode, uint32_t day_scene, ISP_IQParamTypeDef *out_iq);
 
 /**
  * @brief Apply ISP IQ parameters to running hardware registers (hot-swap).
@@ -236,5 +248,28 @@ void camera_configure_pipe1_grayscale(pipe_params_t *pipe1, aicam_bool_t graysca
  * @return AICAM_OK on success, AICAM_ERROR_INVALID_PARAM if hIsp or iq is NULL.
  */
 int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq);
+
+/* ---- AE fast-convergence support (QS quick snapshot) ---- */
+#define CAMERA_AE_STATE_MAGIC   0x41453737U  /* "AE77" */
+typedef struct {
+    uint32_t magic;        /* CAMERA_AE_STATE_MAGIC */
+    uint32_t exposure_us;  /* sensor exposure, microseconds */
+    uint32_t gain_mdb;     /* sensor gain, millidB */
+} camera_ae_state_record_t;
+
+void camera_ae_get_last(uint32_t *exposure_us, uint32_t *gain_mdb);
+int camera_ae_set_last(uint32_t exposure_us, uint32_t gain_mdb);
+aicam_bool_t camera_ae_last_valid(void);
+int camera_stats_get_luma(uint8_t *luma, uint32_t *frame_id);
+int camera_ae_get_target(uint8_t *target);
+
+/* Runtime exposure-cap override (motion-blur test): cap_us=0 restores the
+ * driver default. Returns effective cap (default when override is 0). */
+int camera_exposure_cap_set(uint32_t cap_us);
+uint32_t camera_exposure_cap_get(void);
+/* Highest exposure the AE can actually write: the cap above, rounded down to
+ * the mains-period multiple the anti-flicker logic enforces (equal to the cap
+ * when anti-flicker is off or the cap is already reachable). */
+uint32_t camera_exposure_ceiling_get(void);
 
 #endif

@@ -509,6 +509,10 @@ HAL_StatusTypeDef  HAL_JPEG_Encode_DMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pData
                                        uint8_t *pDataOut, uint32_t OutDataLength);
 HAL_StatusTypeDef  HAL_JPEG_Decode_DMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pDataIn, uint32_t InDataLength,
                                        uint8_t *pDataOutMCU, uint32_t OutDataLength);
+/* NE301 local HAL extension (preserve on CubeN6 upgrades; see stm32n6xx_hal_jpeg.c header):
+ * IT-driven input FIFO + HPDMA-driven output FIFO to avoid STM32N657 JPEG_RX BNDT==0 stalls. */
+HAL_StatusTypeDef  HAL_JPEG_Decode_HybridDMA(JPEG_HandleTypeDef *hjpeg, uint8_t *pDataIn, uint32_t InDataLength,
+                                             uint8_t *pDataOutMCU, uint32_t OutDataLength);
 HAL_StatusTypeDef  HAL_JPEG_Pause(JPEG_HandleTypeDef *hjpeg, uint32_t XferSelection);
 HAL_StatusTypeDef  HAL_JPEG_Resume(JPEG_HandleTypeDef *hjpeg, uint32_t XferSelection);
 void HAL_JPEG_ConfigInputBuffer(JPEG_HandleTypeDef *hjpeg, uint8_t *pNewInputBuffer, uint32_t InDataLength);

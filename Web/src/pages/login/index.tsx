@@ -98,7 +98,15 @@ export default function Login() {
           <CardTitle className="text-text-primary text-2xl font-bold">{i18n._('sys.login.login_title')}</CardTitle>
         </CardHeader>
         <CardContent>
-          <form onSubmit={(e) => { e.preventDefault(); handleLogin(); }}>
+          <form
+            id="login-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!isLoading) {
+                handleLogin().catch(() => undefined);
+              }
+            }}
+          >
             <div className="flex flex-col gap-6">
               <div className="grid gap-2">
                 <Label htmlFor="username">{i18n._('common.username')}</Label>
@@ -124,10 +132,13 @@ export default function Login() {
                 <div className="flex items-center justify-center relative">
                   <Input
                     ref={passwordRef}
+                    id="password"
+                    name="password"
                     type={isPasswordVisible ? 'text' : 'password'}
                     placeholder={i18n._('common.please_enter')}
                     className={`pr-12 ${errors.password ? "border-red-500" : ""}`}
                     disabled={isLoading}
+                    autoComplete="current-password"
                   />
                   <button
                     type="button"
@@ -152,9 +163,9 @@ export default function Login() {
         <CardFooter className="flex-col gap-2">
           <Button
             type="submit"
+            form="login-form"
             variant="primary"
             className="w-full"
-            onClick={handleLogin}
             disabled={isLoading}
           >
             {isLoading ? `${i18n._('common.loading')}...` : i18n._('common.login')}

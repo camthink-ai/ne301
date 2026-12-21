@@ -34,7 +34,7 @@
 #include "webhook_service.h"
 #include "upload_coordinator.h"
 #include "wake_scheduler.h"
-#include "api_ota_module.h"
+#include "ota_service.h"
 #include "Services/Video/video_stream_hub.h"
  
  /* ==================== System Controller Implementation ==================== */
@@ -80,6 +80,7 @@
     bool is_started;                       // Service started status
     bool timer_trigger_configured;         // Timer trigger configuration status
     bool timer_trigger_active;             // Timer trigger active status
+    bool pir_runtime_armed;                // Runtime PIR cb armed (chip OK or IO mode)
     
     // U0 module integration
     uint32_t last_wakeup_flag;             // Last wakeup flag from U0
@@ -757,67 +758,93 @@ static aicam_result_t unregister_pir_runtime_callback(void);
  }
  
  aicam_result_t system_controller_set_work_config(system_controller_t *controller,
-                                                 const work_mode_config_t *config)
+                                                 const work_mode_config_t *config,
+                                                 aicam_bool_t *pir_apply_failed,
+                                                 aicam_bool_t skip_pir_apply)
  {
      if (!controller || !controller->is_initialized || !config) {
          return AICAM_ERROR_INVALID_PARAM;
      }
-     
+
+     if (pir_apply_failed) {
+         *pir_apply_failed = AICAM_FALSE;
+     }
+
      aicam_work_mode_t old_mode = controller->current_work_mode;
-     
+
      // Update configuration
      memcpy(&controller->work_config, config, sizeof(work_mode_config_t));
      controller->current_work_mode = config->work_mode;
- 
+
      //log timer trigger configuration
      LOG_SVC_INFO("Timer trigger configuration: %s", config->timer_trigger.enable ? "enabled" : "disabled");
      LOG_SVC_INFO("Timer trigger capture mode: %d", config->timer_trigger.capture_mode);
      LOG_SVC_INFO("Timer trigger interval: %d", config->timer_trigger.interval_sec);
      LOG_SVC_INFO("Timer trigger time nodes: %d", config->timer_trigger.time_node_count);
-     for (int i = 0; i < config->timer_trigger.time_node_count; i++) {
+     for (uint32_t i = 0; i < config->timer_trigger.time_node_count; i++) {
          LOG_SVC_INFO("Timer trigger time node %d: %d", i, config->timer_trigger.time_node[i]);
      }
-    for (int i = 1; i < config->timer_trigger.time_node_count; i++) {
+    for (uint32_t i = 1; i < config->timer_trigger.time_node_count; i++) {
         LOG_SVC_INFO("Timer trigger weekdays %d: %d", i, config->timer_trigger.weekdays[i]);
     }
 
     // Sync PIR trigger enable state to wakeup source configuration
-    aicam_bool_t pir_was_enabled = controller->work_config.pir_trigger.enable;
+    aicam_bool_t pir_was_enabled = controller->wakeup_sources[WAKEUP_SOURCE_PIR].enabled;
     controller->wakeup_sources[WAKEUP_SOURCE_PIR].enabled = config->pir_trigger.enable;
-    LOG_SVC_INFO("PIR trigger configuration: %s (wakeup source enabled: %s)", 
+    LOG_SVC_INFO("PIR trigger configuration: %s, device_type: %d (wakeup source enabled: %s)",
                  config->pir_trigger.enable ? "enabled" : "disabled",
+                 (int)config->pir_trigger.device_type,
                  controller->wakeup_sources[WAKEUP_SOURCE_PIR].enabled ? "yes" : "no");
-    
-    // Configure PIR sensor if PIR trigger is enabled or configuration changed
-    if (config->pir_trigger.enable) {
+
+    /* Persist FIRST, before the (potentially slow / failing) chip write: an
+     * absent PIR sensor is a normal state — the parameters must survive no
+     * matter what the sensor does, because the sensor may be attached later
+     * (the sleep path re-applies the chip config on every sleep). */
+    uint32_t dbg_t0 = (uint32_t)rtc_get_uptime_ms();   /* stage timing: locate web-POST watchdog stalls */
+    aicam_result_t config_result = save_work_mode_config_to_nvs(controller);
+    LOG_SVC_DEBUG("[PIRDBG] nvs save done +%lu ms", (unsigned long)((uint32_t)rtc_get_uptime_ms() - dbg_t0));
+    if (config_result != AICAM_OK) {
+        LOG_SVC_ERROR("Failed to save work mode configuration persistently: %d", config_result);
+        // Continue execution even if save fails, as the configuration change is already applied
+    }
+
+    // Configure PIR sensor if PIR trigger is enabled or configuration changed.
+    // skip_pir_apply: partial-update callers (timer/remote endpoints) must not
+    // re-run the chip-level PIR write - it is a seconds-long bridge retry loop
+    // and has nothing to do with the field being changed.
+    if (config->pir_trigger.enable && !skip_pir_apply) {
         aicam_result_t pir_result = configure_pir_sensor(controller);
+        LOG_SVC_DEBUG("[PIRDBG] cfg pir done +%lu ms (ret %d)", (unsigned long)((uint32_t)rtc_get_uptime_ms() - dbg_t0), (int)pir_result);
         if (pir_result != AICAM_OK) {
             LOG_SVC_WARN("Failed to configure PIR sensor after config update: %d", pir_result);
+            /* Config is still saved and retried at sleep/boot, but the caller
+             * must be able to surface the chip-level failure (web warning toast).
+             * PIR chip mode: do NOT arm the runtime callback on failure — a
+             * floating INT line would otherwise spam captures. IO mode never
+             * fails here (chip write is skipped). */
+            if (pir_apply_failed) {
+                *pir_apply_failed = AICAM_TRUE;
+            }
+            (void)unregister_pir_runtime_callback();
+            LOG_SVC_INFO("PIR runtime callback not armed (chip config failed)");
         } else {
             LOG_SVC_INFO("PIR sensor configured after config update");
-        }
-        
-        // Register runtime callback if PIR trigger is newly enabled
-        // Also ensure callback is registered if PIR was already enabled (for robustness)
-        if (!pir_was_enabled) {
+
+            // Arm runtime callback only after successful apply (PIR chip write
+            // or IO no-op). Re-register even if already enabled for robustness.
             pir_result = register_pir_runtime_callback(controller);
+            LOG_SVC_DEBUG("[PIRDBG] cb reg done +%lu ms (ret %d)", (unsigned long)((uint32_t)rtc_get_uptime_ms() - dbg_t0), (int)pir_result);
             if (pir_result != AICAM_OK) {
                 LOG_SVC_WARN("Failed to register PIR runtime callback: %d", pir_result);
-            } else {
+            } else if (!pir_was_enabled) {
                 LOG_SVC_INFO("PIR runtime callback registered");
-            }
-        } else {
-            // PIR was already enabled: ensure callback is still registered (re-register for robustness)
-            // This handles cases where callback might have been lost (e.g., u0_module reset)
-            pir_result = register_pir_runtime_callback(controller);
-            if (pir_result != AICAM_OK) {
-                LOG_SVC_WARN("Failed to re-register PIR runtime callback: %d", pir_result);
             } else {
                 LOG_SVC_DEBUG("PIR runtime callback re-registered (was already enabled)");
             }
         }
-    } else {
+    } else if (!config->pir_trigger.enable) {
         // Unregister runtime callback if PIR trigger is disabled
+        // (skip_pir_apply with enable still true must not tear the callback down)
         if (pir_was_enabled) {
             aicam_result_t pir_result = unregister_pir_runtime_callback();
             if (pir_result != AICAM_OK) {
@@ -827,25 +854,19 @@ static aicam_result_t unregister_pir_runtime_callback(void);
             }
         }
     }
-    
-    // Save configuration to persistent storage
-     aicam_result_t config_result = save_work_mode_config_to_nvs(controller);
-     if (config_result != AICAM_OK) {
-         LOG_SVC_ERROR("Failed to save work mode configuration persistently: %d", config_result);
-         // Continue execution even if save fails, as the configuration change is already applied
-     }
-     
-     // Apply timer trigger configuration whenever work mode changes
-     aicam_result_t timer_result = apply_timer_trigger_config(controller, &config->timer_trigger);
+
+    // Apply timer trigger configuration whenever work mode changes
+    aicam_result_t timer_result = apply_timer_trigger_config(controller, &config->timer_trigger);
+    LOG_SVC_DEBUG("[PIRDBG] timer apply done +%lu ms (ret %d)", (unsigned long)((uint32_t)rtc_get_uptime_ms() - dbg_t0), (int)timer_result);
      if (timer_result != AICAM_OK) {
          LOG_SVC_ERROR("Failed to apply timer trigger configuration: %d", timer_result);
      }
-     
+
      // If work mode changed, trigger callback
      if (old_mode != config->work_mode && controller->work_callback) {
          controller->work_callback(old_mode, config->work_mode, controller->work_callback_user_data);
      }
-     
+
      LOG_SVC_DEBUG("Work mode configuration updated");
      return AICAM_OK;
  }
@@ -1017,11 +1038,15 @@ static uint32_t calculate_next_scheduled_interval_trigger(
 static void interval_capture_window(const timer_trigger_config_t *tc,
                                     uint32_t *start_sec, uint32_t *end_sec)
 {
+    /* Both interval modes share one lattice; floor to whole minutes so
+     * nodes land on :00 (HH:MM UI / web parse; clears legacy stamp-seconds).
+     * Normal-mode midnight is stored as 86400 (0 remains "unstamped"). */
     if (tc->interval_mode == AICAM_TIMER_INTERVAL_MODE_SCHEDULED) {
-        *start_sec = tc->start_time;
-        *end_sec = tc->end_time;
+        *start_sec = tc->start_time - (tc->start_time % 60u);
+        *end_sec = tc->end_time - (tc->end_time % 60u);
     } else {
-        *start_sec = tc->anchor_time;
+        uint32_t a = tc->anchor_time % 86400u;
+        *start_sec = a - (a % 60u);
         *end_sec = *start_sec;
     }
 }
@@ -1208,13 +1233,18 @@ static uint32_t s_timer_reg_step_gen = 0;
                  timer_config->anchor_time == 0 && rtc_get_timeStamp() > 0) {
                  /* First enable and no web anchor supplied: stamp "now" as the
                   * daily grid anchor (seconds-of-day — no date component; the
-                  * lattice restarts at this time every day). Never stamp while
-                  * the RTC is invalid — a garbage anchor would poison the grid;
-                  * the fallback in wake_scheduler keeps now+interval until a
-                  * later apply/save stamps a real one. */
+                  * lattice restarts at this time every day). Floor to the
+                  * minute (UI is HH:MM) so nodes land on :00, not the stamp
+                  * second. Never stamp while the RTC is invalid — a garbage
+                  * anchor would poison the grid; the fallback in
+                  * wake_scheduler keeps now+interval until a later apply/save
+                  * stamps a real one. */
                  RTC_TIME_S stamp = rtc_get_time();
+                 /* 0 means "unstamped"; encode midnight as 86400 so an
+                  * auto-stamp (or web "00:00") is not re-stamped next apply. */
+                 uint32_t sod = stamp.hour * 3600u + stamp.minute * 60u;
                  controller->work_config.timer_trigger.anchor_time =
-                     stamp.hour * 3600 + stamp.minute * 60 + stamp.second;
+                     (sod == 0u) ? 86400u : sod;
                  /* save (not raw json_config_set) — it refreshes
                   * video_stream_mode from NVS first, because the RTMP/RTSP
                   * keys are written straight to NVS elsewhere and a full
@@ -1773,6 +1803,12 @@ static void pir_value_change_callback(uint32_t pir_value)
         return;
     }
 
+    /* Chip write failed / not yet armed: ignore (IO mode arms without a write). */
+    if (!g_system_service_ctx.pir_runtime_armed) {
+        LOG_SVC_DEBUG("PIR value changed but runtime not armed, ignoring (value: %u)", pir_value);
+        return;
+    }
+
     // Skip PIR runtime capture when preview is active (if configured)
     if (controller->work_config.pir_trigger.disable_in_preview &&
         video_hub_is_initialized() && video_hub_has_subscribers()) {
@@ -1783,8 +1819,15 @@ static void pir_value_change_callback(uint32_t pir_value)
     // Check trigger type match
     aicam_trigger_type_t trigger_type = controller->work_config.pir_trigger.trigger_type;
     aicam_bool_t should_trigger = AICAM_FALSE;
-    
-    switch (trigger_type) {
+
+    if (controller->work_config.pir_trigger.device_type != AICAM_PIR_DEVICE_IO) {
+        /* PIR chip mode: the conditioning IC drives a high INT pulse on motion,
+         * so U0 reports both edges (1 then 0) for a single motion event. Only
+         * trigger on the rising edge (1), matching PWR_WAKEUP_FLAG_PIR_RISING
+         * in sleep mode and avoiding duplicate back-to-back triggers. */
+        should_trigger = (pir_value == 1);
+    } else {
+        switch (trigger_type) {
         case AICAM_TRIGGER_TYPE_RISING:
             // Trigger on rising edge (0 -> 1)
             should_trigger = (pir_value == 1);
@@ -1808,9 +1851,14 @@ static void pir_value_change_callback(uint32_t pir_value)
         default:
             LOG_SVC_WARN("Unknown PIR trigger type: %d", trigger_type);
             return;
+        }
     }
     
     if (should_trigger) {
+        if (system_service_capture_in_progress()) {
+            LOG_SVC_INFO("PIR runtime trigger ignored: capture already in progress");
+            return;
+        }
         LOG_SVC_INFO("PIR runtime trigger detected (value: %u, trigger_type: %d) - triggering capture (no sleep)", 
                      pir_value, trigger_type);
         
@@ -1839,9 +1887,11 @@ static aicam_result_t register_pir_runtime_callback(system_controller_t *control
     int ret = u0_module_pir_value_change_cb_register(pir_value_change_callback);
     if (ret != 0) {
         LOG_SVC_ERROR("Failed to register PIR value change callback: %d", ret);
+        g_system_service_ctx.pir_runtime_armed = false;
         return AICAM_ERROR;
     }
-    
+
+    g_system_service_ctx.pir_runtime_armed = true;
     LOG_SVC_INFO("PIR runtime callback registered successfully");
     return AICAM_OK;
 }
@@ -1852,6 +1902,7 @@ static aicam_result_t register_pir_runtime_callback(system_controller_t *control
  */
 static aicam_result_t unregister_pir_runtime_callback(void)
 {
+    g_system_service_ctx.pir_runtime_armed = false;
     int ret = u0_module_pir_value_change_cb_unregister();
     if (ret != 0) {
         LOG_SVC_WARN("Failed to unregister PIR value change callback: %d", ret);
@@ -1904,34 +1955,40 @@ static uint32_t configure_u0_wakeup_sources(system_controller_t *controller, uin
         if (controller->work_config.pir_trigger.enable &&
             controller->wakeup_sources[WAKEUP_SOURCE_PIR].enabled &&
             controller->wakeup_sources[WAKEUP_SOURCE_PIR].low_power_supported) {
-            // Select PIR wakeup flag based on trigger type
-            switch (controller->work_config.pir_trigger.trigger_type) {
-                case AICAM_TRIGGER_TYPE_RISING:
-                    wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
-                    LOG_SVC_INFO("PIR wakeup enabled in low power mode: rising edge");
-                    break;
-                case AICAM_TRIGGER_TYPE_FALLING:
-                    wakeup_flags |= PWR_WAKEUP_FLAG_PIR_FALLING;
-                    LOG_SVC_INFO("PIR wakeup enabled in low power mode: falling edge");
-                    break;
-                case AICAM_TRIGGER_TYPE_HIGH:
-                    wakeup_flags |= PWR_WAKEUP_FLAG_PIR_HIGH;
-                    LOG_SVC_INFO("PIR wakeup enabled in low power mode: high level");
-                    break;
-                case AICAM_TRIGGER_TYPE_LOW:
-                    wakeup_flags |= PWR_WAKEUP_FLAG_PIR_LOW;
-                    LOG_SVC_INFO("PIR wakeup enabled in low power mode: low level");
-                    break;
-                case AICAM_TRIGGER_TYPE_BOTH_EDGES:
-                    // Both edges: use rising edge as default
-                    wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
-                    LOG_SVC_INFO("PIR wakeup enabled in low power mode: both edges (using rising)");
-                    break;
-                default:
-                    // Default to rising edge
-                    wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
-                    LOG_SVC_INFO("PIR wakeup enabled in low power mode: default (rising edge)");
-                    break;
+            /* PIR chip mode: the conditioning IC drives a motion pulse on its
+             * INT output - always arm the rising edge regardless of what the
+             * (hidden) trigger_type field holds. IO mode: the wake edge is
+             * user-selected via trigger_type. */
+            if (controller->work_config.pir_trigger.device_type == AICAM_PIR_DEVICE_IO) {
+                switch (controller->work_config.pir_trigger.trigger_type) {
+                    case AICAM_TRIGGER_TYPE_RISING:
+                        wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
+                        LOG_SVC_INFO("IO wakeup enabled in low power mode: rising edge");
+                        break;
+                    case AICAM_TRIGGER_TYPE_FALLING:
+                        wakeup_flags |= PWR_WAKEUP_FLAG_PIR_FALLING;
+                        LOG_SVC_INFO("IO wakeup enabled in low power mode: falling edge");
+                        break;
+                    case AICAM_TRIGGER_TYPE_HIGH:
+                        wakeup_flags |= PWR_WAKEUP_FLAG_PIR_HIGH;
+                        LOG_SVC_INFO("IO wakeup enabled in low power mode: high level");
+                        break;
+                    case AICAM_TRIGGER_TYPE_LOW:
+                        wakeup_flags |= PWR_WAKEUP_FLAG_PIR_LOW;
+                        LOG_SVC_INFO("IO wakeup enabled in low power mode: low level");
+                        break;
+                    case AICAM_TRIGGER_TYPE_BOTH_EDGES:
+                        wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
+                        LOG_SVC_INFO("IO wakeup enabled in low power mode: both edges (using rising)");
+                        break;
+                    default:
+                        wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
+                        LOG_SVC_INFO("IO wakeup enabled in low power mode: default (rising edge)");
+                        break;
+                }
+            } else {
+                wakeup_flags |= PWR_WAKEUP_FLAG_PIR_RISING;
+                LOG_SVC_INFO("PIR wakeup enabled in low power mode: rising edge (chip INT)");
             }
         }
          
@@ -2151,18 +2208,25 @@ static aicam_result_t configure_pir_sensor(system_controller_t *controller)
     if (!controller) {
         return AICAM_ERROR_INVALID_PARAM;
     }
-    
+
     // Check if PIR wakeup is enabled
     if (!controller->work_config.pir_trigger.enable ||
         !controller->wakeup_sources[WAKEUP_SOURCE_PIR].enabled) {
         return AICAM_OK;  // PIR not enabled, skip configuration
     }
-    
+
+    /* Plain IO signal on the wake input: there is no PIR conditioning chip to
+     * program - the wake edge comes from trigger_type alone. */
+    if (controller->work_config.pir_trigger.device_type == AICAM_PIR_DEVICE_IO) {
+        LOG_SVC_INFO("PIR input is IO mode - skipping chip configuration");
+        return AICAM_OK;
+    }
+
     // Configure PIR sensor with parameters from configuration
     ms_bridging_pir_cfg_t pir_cfg = {0};
     pir_cfg.sensitivity_level = controller->work_config.pir_trigger.sensitivity_level;
     if (pir_cfg.sensitivity_level == 0) {
-        pir_cfg.sensitivity_level = 30;  // Default if not configured (web enforces 10-255, 0 only from degenerate configs)
+        pir_cfg.sensitivity_level = 77;  // Outdoor anti-jam factory default (web enforces 10-255; 0 only from degenerate configs)
     }
     // ignore_time_s == 0 (0.5s) and pulse_count == 0 (1 pulse, web stores value-1)
     // are legal register values selectable from the web UI - no override here.
@@ -2538,22 +2602,36 @@ static aicam_result_t prepare_for_sleep(void)
     g_system_service_ctx.timer_trigger_configured = false;
     g_system_service_ctx.timer_trigger_active = false;
     
-    // Initialize PIR sensor if PIR trigger is enabled
+    // Initialize PIR sensor if PIR trigger is enabled.
+    // On a low-power one-shot capture wake (RTC/PIR/Button-short/IO), the wake
+    // path already performs the single capture and re-applies PIR config right
+    // before sleep (prepare_for_sleep). Arming the runtime PIR callback here
+    // would fire concurrently with the in-flight wakeup capture (returning
+    // AICAM_ERROR_BUSY/-6) and could invoke a second capture against a freed
+    // quick_snapshot buffer.
     if (g_system_service_ctx.controller->work_config.pir_trigger.enable) {
-        result = configure_pir_sensor(g_system_service_ctx.controller);
-        if (result != AICAM_OK) {
-            LOG_SVC_WARN("Failed to initialize PIR sensor on startup: %d", result);
-            // Continue even if PIR initialization fails
+        aicam_bool_t low_power_one_shot_wake =
+            (g_system_service_ctx.controller->power_config.current_mode == POWER_MODE_LOW_POWER) &&
+            system_service_requires_time_optimized_mode(system_service_get_wakeup_source_type());
+        if (low_power_one_shot_wake) {
+            LOG_SVC_INFO("Skipping runtime PIR callback arming on low-power one-shot wake");
         } else {
-            LOG_SVC_INFO("PIR sensor initialized on startup");
-        }
-        
-        // Register PIR value change callback for runtime trigger
-        result = register_pir_runtime_callback(g_system_service_ctx.controller);
-        if (result != AICAM_OK) {
-            LOG_SVC_WARN("Failed to register PIR runtime callback: %d", result);
-        } else {
-            LOG_SVC_INFO("PIR runtime callback registered");
+            result = configure_pir_sensor(g_system_service_ctx.controller);
+            if (result != AICAM_OK) {
+                LOG_SVC_WARN("Failed to initialize PIR sensor on startup: %d", result);
+                /* PIR chip write failed: leave runtime callback unarmed. IO mode
+                 * returns OK without a chip write, so it still arms below. */
+            } else {
+                LOG_SVC_INFO("PIR sensor initialized on startup");
+
+                // Register PIR value change callback for runtime trigger
+                result = register_pir_runtime_callback(g_system_service_ctx.controller);
+                if (result != AICAM_OK) {
+                    LOG_SVC_WARN("Failed to register PIR runtime callback: %d", result);
+                } else {
+                    LOG_SVC_INFO("PIR runtime callback registered");
+                }
+            }
         }
     }
     
@@ -3121,7 +3199,7 @@ aicam_bool_t system_service_requires_only_essential_services(wakeup_source_type_
      work_mode_config_t work_config;
      aicam_result_t result = json_config_get_work_mode_config(&work_config);
      if (result == AICAM_OK) {
-         result = system_controller_set_work_config(g_system_service_ctx.controller, &work_config);
+         result = system_controller_set_work_config(g_system_service_ctx.controller, &work_config, NULL, AICAM_FALSE);
          if (result != AICAM_OK) {
              LOG_SVC_ERROR("Failed to load work mode config: %d", result);
              return result;
@@ -3539,12 +3617,14 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
 
     g_fast_fail_mqtt_policy = resolved.fast_fail_mqtt;
 
+    aicam_bool_t ai_filtered = AICAM_FALSE;
     uint64_t start_ms = rtc_get_uptime_ms();
     aicam_result_t ret = system_service_capture_and_upload_mqtt(
         resolved.enable_ai,
         resolved.chunk_size,
         resolved.store_to_sd,
-        resolved.trigger_type);
+        resolved.trigger_type,
+        &ai_filtered);
     uint64_t duration_ms = rtc_get_uptime_ms() - start_ms;
 
     g_fast_fail_mqtt_policy = AICAM_FALSE;
@@ -3552,6 +3632,7 @@ aicam_result_t system_service_capture_request(const system_capture_request_t *re
     if (response) {
         response->result = ret;
         response->duration_ms = duration_ms;
+        response->ai_filtered = ai_filtered;
     }
 
     return ret;
@@ -3740,11 +3821,42 @@ static aicam_result_t generate_inference_json(const nn_result_t *nn_result,
  * @param qos MQTT QoS level (0, 1, or 2)
  * @return AICAM_OK on success, error code otherwise
  */
+/* AI-filter label gate: does a detection's class name pass the
+ * comma-separated allowed list? Empty list = all labels allowed. An empty
+ * detection name can never match a non-empty list. */
+static aicam_bool_t ai_filter_label_ok(const char *labels_csv, const char *class_name)
+{
+    if (labels_csv == NULL || labels_csv[0] == '\0') {
+        return AICAM_TRUE;
+    }
+    if (class_name == NULL || class_name[0] == '\0') {
+        return AICAM_FALSE;
+    }
+    size_t name_len = strlen(class_name);
+    const char *p = labels_csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == name_len && strncmp(p, class_name, len) == 0) {
+            return AICAM_TRUE;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return AICAM_FALSE;
+}
+
 aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                                                      uint32_t chunk_size,
                                                      aicam_bool_t store_to_sd,
-                                                     aicam_capture_trigger_t trigger_type)
+                                                     aicam_capture_trigger_t trigger_type,
+                                                     aicam_bool_t *ai_filtered_out)
 {
+    if (ai_filtered_out) {
+        *ai_filtered_out = AICAM_FALSE;
+    }
     if (g_capture_in_progress || ota_is_upload_in_progress()) {
         LOG_SVC_WARN("Capture rejected: busy or OTA in progress");
         return AICAM_ERROR_BUSY;
@@ -3760,6 +3872,34 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     // Record start time for total duration calculation (use uptime for accurate timing)
     uint64_t total_start_time = rtc_get_uptime_ms();
     uint64_t step_start_time, step_end_time, step_duration;
+
+    /* AI master switch (capture settings, "capture AI participation"):
+     * off = this capture runs WITHOUT AI inference, regardless of the
+     * per-request enable_ai flag (web / button / MQTT remote all funnel
+     * through here). The live preview pipeline and its always-on inference
+     * are NOT touched by this switch.
+     *
+     * Wake/quick-snapshot already loaded NVS_KEY_IMAGE_AI_CAPTURE into
+     * qs_snapshot_config_t — reuse that instead of device_service_camera_get_config()
+     * (which tries CAM_CMD_GET_SENSOR_PARAM and WARN-spams when the sensor
+     * is not ready yet). Non-QS captures read the same flag from json_config. */
+    {
+        aicam_bool_t ai_cap = AICAM_TRUE;
+        if (quick_snapshot_is_init()) {
+            qs_snapshot_config_t qs_cfg;
+            if (quick_snapshot_wait_config(&qs_cfg) == AICAM_OK) {
+                ai_cap = qs_cfg.ai_enabled ? AICAM_TRUE : AICAM_FALSE;
+            }
+        } else {
+            image_config_t img_cfg;
+            if (json_config_get_device_service_image_config(&img_cfg) == AICAM_OK) {
+                ai_cap = img_cfg.ai_capture_enable;
+            }
+        }
+        if (ai_cap == AICAM_FALSE) {
+            enable_ai = AICAM_FALSE;
+        }
+    }
 
     LOG_SVC_INFO("========== Starting image capture and MQTT upload (AI: %s) ==========", 
                  enable_ai ? "enabled" : "disabled");
@@ -3813,6 +3953,25 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
                      jpeg_size, (unsigned long)frame_id, (unsigned long)step_duration);
     }
 
+    /* Capture/QS freeze under the nn mutex (nn_inference_frame_owned). QS
+     * keeps its own snapshot in s_ai_result and only hands us a shallow
+     * alias, so clone once more here for an independently owned copy.
+     * device_service paths already return an owned result. */
+    aicam_bool_t nn_owned = AICAM_FALSE;
+    if (enable_ai && nn_result.is_valid) {
+        if (requires_time_optimized_mode && quick_snapshot_is_init()) {
+            nn_result_t qs_snap = nn_result;
+            memset(&nn_result, 0, sizeof(nn_result));
+            if (nn_result_deep_copy(&nn_result, &qs_snap) == 0) {
+                nn_owned = AICAM_TRUE;
+            } else {
+                LOG_SVC_ERROR("AI result deep-copy failed - dropping AI payload for this capture");
+            }
+        } else {
+            nn_owned = AICAM_TRUE;
+        }
+    }
+
     /* Route ALL modes through upload_coordinator. It handles:
      *   INSTANT    → persist + synchronous upload via upload_one_record()
      *   BATCH      → persist + kick when batch_count reached
@@ -3823,6 +3982,90 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
     {
         capture_upload_config_t cu_cfg;
         (void)json_config_get_capture_upload_config(&cu_cfg);
+
+        /* AI inference filter: drop the WHOLE capture (storage AND upload)
+         * unless the model produced a detection whose confidence meets
+         * ai_filter_threshold. This is the capture-settings gate, independent
+         * of the debug-page inference threshold - which has already filtered
+         * the detections inside nn_result, so the effective gate is the larger
+         * of the two thresholds. */
+        /* enable_ai == FALSE (master switch off): no inference ran, so the
+         * filter has nothing to judge on - keep the capture instead of
+         * dropping it. */
+        if (cu_cfg.ai_filter_enable && enable_ai) {
+            /* A detection passes when confidence >= threshold AND its label
+             * is in ai_filter_labels (empty list = all). class_name fallback
+             * mirrors the JSON serializer ("person" for MPE results that
+             * carry no class name). */
+            uint32_t best_conf = 0;
+            aicam_bool_t pass = AICAM_FALSE;
+            aicam_bool_t conf_semantics = AICAM_TRUE;
+            if (!enable_ai || !nn_result.is_valid) {
+                best_conf = 0;
+            } else switch (nn_result.type) {
+                case PP_TYPE_OD:
+                    for (uint32_t i = 0; i < nn_result.od.nb_detect; i++) {
+                        uint32_t c = (uint32_t)(nn_result.od.detects[i].conf * 100.0f + 0.5f);
+                        if (c > best_conf) best_conf = c;
+                        if (c >= cu_cfg.ai_filter_threshold &&
+                            ai_filter_label_ok(cu_cfg.ai_filter_labels,
+                                               nn_result.od.detects[i].class_name)) {
+                            pass = AICAM_TRUE;
+                        }
+                    }
+                    break;
+                case PP_TYPE_MPE:
+                    for (uint32_t i = 0; i < nn_result.mpe.nb_detect; i++) {
+                        uint32_t c = (uint32_t)(nn_result.mpe.detects[i].conf * 100.0f + 0.5f);
+                        if (c > best_conf) best_conf = c;
+                        if (c >= cu_cfg.ai_filter_threshold &&
+                            ai_filter_label_ok(cu_cfg.ai_filter_labels,
+                                               nn_result.mpe.detects[i].class_name
+                                                   ? nn_result.mpe.detects[i].class_name
+                                                   : "person")) {
+                            pass = AICAM_TRUE;
+                        }
+                    }
+                    break;
+                case PP_TYPE_ISEG:
+                    for (uint32_t i = 0; i < nn_result.iseg.nb_detect; i++) {
+                        uint32_t c = (uint32_t)(nn_result.iseg.detects[i].conf * 100.0f + 0.5f);
+                        if (c > best_conf) best_conf = c;
+                        if (c >= cu_cfg.ai_filter_threshold &&
+                            ai_filter_label_ok(cu_cfg.ai_filter_labels,
+                                               nn_result.iseg.detects[i].class_name)) {
+                            pass = AICAM_TRUE;
+                        }
+                    }
+                    break;
+                default:
+                    /* Classification/segmentation outputs carry no per-detect
+                     * confidence - the filter has no meaning for them. */
+                    conf_semantics = AICAM_FALSE;
+                    break;
+            }
+            if (conf_semantics && !pass) {
+                LOG_SVC_INFO("Capture dropped by AI filter: best conf %u%% (threshold %u%%, labels '%s')",
+                             (unsigned)best_conf, (unsigned)cu_cfg.ai_filter_threshold,
+                             cu_cfg.ai_filter_labels);
+                if (ai_filtered_out) {
+                    *ai_filtered_out = AICAM_TRUE;
+                }
+                if (jpeg_copy && jpeg_buffer == jpeg_copy) {
+                    buffer_free(jpeg_buffer);
+                } else if (jpeg_buffer) {
+                    device_service_camera_free_jpeg_buffer(jpeg_buffer);
+                }
+                jpeg_buffer = NULL;
+                jpeg_copy = NULL;
+                if (nn_owned) {
+                    nn_result_release(&nn_result);
+                    nn_owned = AICAM_FALSE;
+                }
+                g_capture_in_progress = AICAM_FALSE;
+                return AICAM_OK;
+            }
+        }
 
         /* Build metadata now so the coordinator can freeze it. */
         jpegc_params_t jpeg_enc_param = {0};
@@ -3905,6 +4148,14 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
             device_service_camera_free_jpeg_buffer(inf_jpeg);
         }
         if (ai_json) cJSON_free(ai_json);
+        if (ai_result_ptr) {
+            mqtt_service_release_ai_result(&mqtt_ai_result);
+            ai_result_ptr = NULL;
+        }
+        if (nn_owned) {
+            nn_result_release(&nn_result);
+            nn_owned = AICAM_FALSE;
+        }
         if (jpeg_copy && jpeg_buffer == jpeg_copy) {
             buffer_free(jpeg_buffer);
         } else {
@@ -4515,11 +4766,11 @@ static int pir_cfg_cmd(int argc, char **argv)
 {
     if (argc < 2) {
         LOG_SVC_INFO("Usage: pir_cfg [sensitivity] [ignore_time] [pulse_count] [window_time]");
-        LOG_SVC_INFO("  sensitivity:  Sensitivity level (recommended >30, default: 30)");
+        LOG_SVC_INFO("  sensitivity:  Sensitivity level (recommended >30, default: 77 = outdoor 40%%)");
         LOG_SVC_INFO("  ignore_time:  Ignore time after interrupt (0-15, default: 7 = 4s)");
-        LOG_SVC_INFO("  pulse_count:  Pulse count (1-4, default: 1)");
-        LOG_SVC_INFO("  window_time:  Window time (0-3, default: 0 = 2s)");
-        LOG_SVC_INFO("Example: pir_cfg 30 7 1 0");
+        LOG_SVC_INFO("  pulse_count:  Pulse count register 0-3 (actual pulses = value+1; default: 1 = 2 pulses)");
+        LOG_SVC_INFO("  window_time:  Window time (0-3, default: 1 = 4s)");
+        LOG_SVC_INFO("Example: pir_cfg 77 7 1 1");
         return 0;
     }
     
@@ -4539,10 +4790,11 @@ static int pir_cfg_cmd(int argc, char **argv)
         pir_cfg.window_time_s = (uint8_t)atoi(argv[4]);
     }
     
-    // Set default values if not provided
-    if (pir_cfg.sensitivity_level == 0) pir_cfg.sensitivity_level = 30;
+    // Set default values if not provided (室外抗干扰 / first web preset)
+    if (pir_cfg.sensitivity_level == 0) pir_cfg.sensitivity_level = 77;
     if (pir_cfg.ignore_time_s == 0 && argc < 3) pir_cfg.ignore_time_s = 7;
     if (pir_cfg.pulse_count == 0 && argc < 4) pir_cfg.pulse_count = 1;
+    if (pir_cfg.window_time_s == 0 && argc < 5) pir_cfg.window_time_s = 1;
     
     pir_cfg.motion_enable = 1;
     pir_cfg.interrupt_src = 0;

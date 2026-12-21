@@ -86,6 +86,21 @@ int sl_net_netif_ctrl(const char *if_name, netif_cmd_t cmd, void *param);
 int sl_net_start_scan(wireless_scan_callback_t callback);
 wireless_scan_result_t *sl_net_get_strorage_scan_result(void);
 int sl_net_update_strorage_scan_result(uint32_t timeout_ms);
+/// @brief Scan with softAP policy. full_channel=1: tear softAP down for a
+///        multi-channel EXTENDED scan (SiWx917 concurrent radio cannot leave
+///        the softAP channel while beaconing). full_channel=0: keep softAP up
+///        and ACTIVE-scan only its current channel. Falls back to full when
+///        softAP is not up. Web/manual scans should keep full_channel=1.
+int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channel);
+/// @brief If softAP is UP on a different channel, briefly re-home it onto
+///        `channel` (1-14). No-op when already aligned or AP is down (channel
+///        is stored for the next ap_up). Used before same-channel STA reconnect.
+int sl_net_ap_align_to_channel(uint8_t channel);
+
+/// @brief True while the SiWx firmware-recovery path owns STA/AP (deinit→re-init).
+///        Callers must not CFG/UP/scan STA until this clears — auto-reconnect
+///        in particular would just hit SL_STATUS_BUSY and fight recovery.
+uint8_t sl_net_wifi_is_recovering(void);
 
 /**************************************** WiFi Region (Country) Code *******************************************/
 /// @brief Configure WiFi region code. Only effective when both WiFi netifs are DEINIT

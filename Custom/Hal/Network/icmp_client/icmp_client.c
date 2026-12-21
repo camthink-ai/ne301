@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
+#include "lwip/tcpip.h"
 #include "ping.h"
 #include "Log/debug.h"
 #include "icmp_client.h"
@@ -31,7 +32,9 @@ int icmp_client_cmd_deal(int argc, char* argv[])
     if (ipaddr_aton(argv[1], &target)) {
         ping_init(&target);
     } else {
+        LOCK_TCPIP_CORE();
         err = dns_gethostbyname(argv[1], &target, icmp_client_dns_found, NULL);
+        UNLOCK_TCPIP_CORE();
         if (err == ERR_OK) {
             ping_init(&target);
         } else if (err != ERR_INPROGRESS) {

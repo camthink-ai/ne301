@@ -696,6 +696,16 @@ tcp_listen_input(struct tcp_pcb_listen *pcb)
     /* inherit socket options */
     npcb->so_options = pcb->so_options & SOF_INHERITED;
     npcb->netif_idx = pcb->netif_idx;
+    /* NE301: pin unbound (wildcard-listen) connections to the ingress netif
+     * so replies egress the interface the SYN arrived on. Upstream lwip
+     * leaves netif_idx at NO_INDEX here and tcp_route() falls back to
+     * ip4_route(), which returns the FIRST netif whose subnet matches the
+     * destination — wrong when another interface shares the listener's
+     * subnet (uplink on the hotspot subnet). Bound listeners keep their
+     * explicit netif_idx. */
+    if (npcb->netif_idx == NETIF_NO_INDEX && ip_data.current_input_netif != NULL) {
+      npcb->netif_idx = netif_get_index(ip_data.current_input_netif);
+    }
     /* Register the new PCB so that we can begin receiving segments
        for it. */
     TCP_REG_ACTIVE(npcb);

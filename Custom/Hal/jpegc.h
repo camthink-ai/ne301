@@ -75,6 +75,7 @@ typedef struct {
     device_t *dev;
     jpegc_mode_e mode;
     osMutexId_t mtx_id;
+    osMutexId_t op_mtx_id;
     osEventFlagsId_t evt_id;
     osSemaphoreId_t sem_id;
     osSemaphoreId_t sem_enc;
@@ -98,5 +99,7 @@ typedef struct {
 
 int jpegc_register(void);
 int jpegc_unregister(void);
+void jpegc_session_lock(void);
+void jpegc_session_unlock(void);
 
 #endif

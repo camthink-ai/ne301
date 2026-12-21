@@ -178,26 +178,41 @@ static const char *get_mime_type(const char *filename) {
      }
  }
  
+/* Must match asset_file_index_t.path[] (56). The previous 32-byte stack
+ * buffer truncated Vite hashed names such as
+ * assets/websocket-init-yiJ-u6et.js (33) and
+ * assets/camthink_Vision_AI_camera-*.webp (46), so lookups failed and the
+ * SPA fallback served index.html as text/html for module scripts — blank
+ * page + browser MIME error. */
+#define WEB_ASSET_PATH_MAX 56
+
  const web_asset_t* web_asset_find(const char* path) {
      if (!path || !web_assets) return NULL;
-     
+
+     const char* p_path = (path[0] == '/') ? path + 1 : path;
+
      for (uint32_t i = 0; i < g_asset_count; i++) {
-         char asset_path_normalized[32];
-         strncpy(asset_path_normalized, web_assets[i].path, sizeof(asset_path_normalized) - 1);
-         for(char *p = asset_path_normalized; *p; ++p) {
-             if(*p == '\\') *p = '/';
+         char asset_path_normalized[WEB_ASSET_PATH_MAX + 1];
+         strncpy(asset_path_normalized, web_assets[i].path, WEB_ASSET_PATH_MAX);
+         asset_path_normalized[WEB_ASSET_PATH_MAX] = '\0';
+         for (char *p = asset_path_normalized; *p; ++p) {
+             if (*p == '\\') {
+                 *p = '/';
+             }
          }
-         
-         //ignore the leading '/'
-         const char* p_path = (path[0] == '/') ? path + 1 : path;
-         
-         if (strncmp(asset_path_normalized, p_path, strlen(asset_path_normalized)) == 0) {
+
+         const char* ap =
+             (asset_path_normalized[0] == '/') ? asset_path_normalized + 1
+                                               : asset_path_normalized;
+
+         /* Exact match only — prefix strncmp falsely hit shorter names and
+          * made missing hashed chunks look "found". */
+         if (strcmp(ap, p_path) == 0) {
              return &web_assets[i];
          }
      }
 
-    // not found,default to index.html
-    return web_asset_find("index.html");
+     return NULL;
 }
 
 uint32_t web_asset_get_count(void) {

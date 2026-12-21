@@ -21,6 +21,7 @@
 #include "../Inc/xspim.h"
 #include "main.h"
 #include <stdio.h>
+#include <string.h>
 
 /* USER CODE BEGIN 0 */
 
@@ -88,7 +89,9 @@ void MX_XSPI2_Init(void)
 
     /* USER CODE END XSPI2_Init 0 */
 
+#ifndef XSPI_SKIP_XSPIM_CONFIG
     XSPIM_CfgTypeDef sXspiManagerCfg = {0};
+#endif
 
     /* USER CODE BEGIN XSPI2_Init 1 */
 
@@ -97,17 +100,19 @@ void MX_XSPI2_Init(void)
     hxspi2.Instance = XSPI2;
     hxspi2.Init.FifoThresholdByte = 4;
     hxspi2.Init.MemoryMode = HAL_XSPI_SINGLE_MEM;
-    hxspi2.Init.MemoryType = HAL_XSPI_MEMTYPE_MICRON;     /* GD55 */
+    hxspi2.Init.MemoryType = HAL_XSPI_MEMTYPE_MICRON;     /* GD55 / SPI detect */
 #if defined(BOARD_FLASH_SIZE) && BOARD_FLASH_SIZE == 128
     hxspi2.Init.MemorySize = HAL_XSPI_SIZE_1GB;
 #else
     hxspi2.Init.MemorySize = HAL_XSPI_SIZE_512MB;
 #endif
-    hxspi2.Init.ChipSelectHighTimeCycle = 1;
+    /* 8 cycles @ 200 MHz = 40 ns: meets tSHSL (Read & Write) for both MX66 and GD55 */
+    hxspi2.Init.ChipSelectHighTimeCycle = 8;
     hxspi2.Init.FreeRunningClock = HAL_XSPI_FREERUNCLK_DISABLE;
     hxspi2.Init.ClockMode = HAL_XSPI_CLOCK_MODE_0;
     hxspi2.Init.WrapSize = HAL_XSPI_WRAP_NOT_SUPPORTED;
-    hxspi2.Init.ClockPrescaler = 1;
+    /* Start at 50 MHz for 1-line SPI detect/config; switched to 200 MHz in OctalDTRModeCfg */
+    hxspi2.Init.ClockPrescaler = XSPI2_CLK_PRESCALER_INIT;
     hxspi2.Init.SampleShifting = HAL_XSPI_SAMPLE_SHIFT_NONE;
     hxspi2.Init.DelayHoldQuarterCycle = HAL_XSPI_DHQC_ENABLE;
     hxspi2.Init.ChipSelectBoundary = HAL_XSPI_BONDARYOF_NONE;
@@ -143,25 +148,9 @@ void MX_XSPI2_Init(void)
         // Error_Handler();
     }
 
-    /* If MX66 detected, switch MemoryType from MICRON to MACRONIX */
-    if (xspi_nor_chip == XSPI_NOR_CHIP_MX66) {
-        if (HAL_XSPI_Abort(&hxspi2) != HAL_OK) {
-            Error_Handler();
-        }
-        if (HAL_XSPI_DeInit(&hxspi2) != HAL_OK) {
-            Error_Handler();
-        }
-        hxspi2.Init.MemoryType = HAL_XSPI_MEMTYPE_MACRONIX;
-        if (HAL_XSPI_Init(&hxspi2) != HAL_OK) {
-            Error_Handler();
-        }
-#ifndef XSPI_SKIP_XSPIM_CONFIG
-        if (HAL_XSPIM_Config(&hxspi2, &sXspiManagerCfg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
-            Error_Handler();
-        }
-#endif
-    }
-
+    /* MX66 MemoryType→MACRONIX is applied inside OctalDTRModeCfg after the
+     * CR2 DOPI write via HAL_XSPI_SetMemoryType (no DeInit: Appli runs from
+     * PSRAM and MspDeInit must not kill XSPIM). */
     XSPI_NOR_OctalDTRModeCfg(&hxspi2);
 
 }
@@ -232,8 +221,10 @@ void HAL_XSPI_MspDeInit(XSPI_HandleTypeDef* hxspi)
         /* USER CODE BEGIN XSPI2_MspDeInit 0 */
 
         /* USER CODE END XSPI2_MspDeInit 0 */
-        /* Peripheral clock disable */
-        __HAL_RCC_XSPIM_CLK_DISABLE();
+        /* Peripheral clock disable. Keep XSPIM if XSPI1 (PSRAM) is still up. */
+        if (__HAL_RCC_XSPI1_IS_CLK_ENABLED() == 0U) {
+            __HAL_RCC_XSPIM_CLK_DISABLE();
+        }
         __HAL_RCC_XSPI2_CLK_DISABLE();
 
         /**XSPI2 GPIO Configuration
@@ -265,8 +256,10 @@ void HAL_XSPI_MspDeInit(XSPI_HandleTypeDef* hxspi)
         /* USER CODE BEGIN XSPI1_MspDeInit 0 */
 
         /* USER CODE END XSPI1_MspDeInit 0 */
-        /* Peripheral clock disable */
-        __HAL_RCC_XSPIM_CLK_DISABLE();
+        /* Peripheral clock disable. Keep XSPIM if XSPI2 (NOR) is still up. */
+        if (__HAL_RCC_XSPI2_IS_CLK_ENABLED() == 0U) {
+            __HAL_RCC_XSPIM_CLK_DISABLE();
+        }
         __HAL_RCC_XSPI1_CLK_DISABLE();
 
         /**XSPI1 GPIO Configuration
@@ -565,18 +558,26 @@ static void XSPI_WriteEnable(XSPI_HandleTypeDef *hxspi)
         sCommand.DummyCycles    = GD55_DUMMY_CLOCK_CYCLES_READ_OCTAL;
     }
 
-    do
     {
-        if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        uint32_t start_tick = HAL_GetTick();
+        do
         {
-            Error_Handler();
-        }
+            if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+            {
+                Error_Handler();
+            }
 
-        if (HAL_XSPI_Receive(hxspi, reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        {
+            if (HAL_XSPI_Receive(hxspi, reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+            {
+                Error_Handler();
+            }
+        } while (((reg[0] & WRITE_ENABLE_MASK_VALUE) != WRITE_ENABLE_MATCH_VALUE) &&
+                 ((HAL_GetTick() - start_tick) < HAL_XSPI_TIMEOUT_DEFAULT_VALUE));
+
+        if ((reg[0] & WRITE_ENABLE_MASK_VALUE) != WRITE_ENABLE_MATCH_VALUE) {
             Error_Handler();
         }
-    } while((reg[0] & WRITE_ENABLE_MASK_VALUE) != WRITE_ENABLE_MATCH_VALUE);
+    }
 }
 
 /**
@@ -648,128 +649,278 @@ static void XSPI_AutoPollingMemReady(XSPI_HandleTypeDef *hxspi)
 }
 
 /**
-* @brief  This function configure the memory in Octal DTR mode.
+ * @brief  SPI-mode WREN + poll WEL=1 (before the chip enters OPI).
+ */
+static void XSPI_SPI_WriteEnable(XSPI_HandleTypeDef *hxspi)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+    XSPI_AutoPollingTypeDef sConfig = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_1_LINE;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
+    sCommand.Instruction        = WRITE_ENABLE_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_NONE;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_NONE;
+    sCommand.DummyCycles        = 0;
+    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+
+    sConfig.MatchMode     = HAL_XSPI_MATCH_MODE_AND;
+    sConfig.AutomaticStop = HAL_XSPI_AUTOMATIC_STOP_ENABLE;
+    sConfig.IntervalTime  = AUTO_POLLING_INTERVAL;
+    sConfig.MatchMask     = WRITE_ENABLE_MASK_VALUE;
+    sConfig.MatchValue    = WRITE_ENABLE_MATCH_VALUE;
+
+    sCommand.Instruction = READ_STATUS_REG_CMD;
+    sCommand.DataMode    = HAL_XSPI_DATA_1_LINE;
+    sCommand.DataLength  = 1;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_AutoPolling(hxspi, &sConfig, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+/**
+ * @brief  Wait until XSPI hardware BUSY flag clears (including DLL calibration).
+ */
+static void XSPI_WaitNotBusy(XSPI_HandleTypeDef *hxspi, uint32_t timeout_ms)
+{
+    uint32_t start_tick = HAL_GetTick();
+    while ((hxspi->Instance->SR & XSPI_SR_BUSY) != 0U) {
+        if ((HAL_GetTick() - start_tick) >= timeout_ms) {
+            Error_Handler();
+        }
+    }
+}
+
+/**
+ * @brief  Update DCR1.MTYP on hxspi only (without touching XSPI1/XSPIM).
+ *         Disables CR.EN while idle, matching HAL_XSPI_Init's register sequence.
+ */
+static void XSPI_SetMemoryTypeSafe(XSPI_HandleTypeDef *hxspi, uint32_t mem_type)
+{
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    CLEAR_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    if (HAL_XSPI_SetMemoryType(hxspi, mem_type) != HAL_OK) {
+        Error_Handler();
+    }
+    SET_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+}
+
+/**
+ * @brief  Update DCR2.PRESCALER and wait for STM32N6 XSPI DLL calibration (BUSY=0).
+ */
+static void XSPI_SetClockPrescalerSafe(XSPI_HandleTypeDef *hxspi, uint32_t prescaler)
+{
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    CLEAR_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    if (HAL_XSPI_SetClockPrescaler(hxspi, prescaler) != HAL_OK) {
+        Error_Handler();
+    }
+    /* Writing DCR2.PRESCALER triggers hardware calibration; wait for BUSY=0. */
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    SET_BIT(hxspi->Instance->CR, XSPI_CR_EN);
+    XSPI_WaitNotBusy(hxspi, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+}
+
+/**
+ * @brief  SPI-mode WRCR2 (MX66) — 0x72, 32-bit address, 1 data byte.
+ */
+static void XSPI_MX66_WriteCfg2(XSPI_HandleTypeDef *hxspi, uint32_t addr, uint8_t value)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_1_LINE;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
+    sCommand.Instruction        = MX66_WRITE_CFG_REG_2_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_1_LINE;
+    sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
+    sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_DISABLE;
+    sCommand.Address            = addr;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_1_LINE;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_DISABLE;
+    sCommand.DataLength         = 1;
+    sCommand.DummyCycles        = 0;
+    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Transmit(hxspi, &value, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+/**
+ * @brief  OPI DTR RDCR2 (MX66) — 0x718E, 32-bit address, 5 dummy, 2 bytes DTR+DQS.
+ */
+static uint8_t XSPI_MX66_ReadCfg2OPI(XSPI_HandleTypeDef *hxspi, uint32_t addr)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+    uint8_t reg[2] = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_8_LINES;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_16_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_ENABLE;
+    sCommand.Instruction        = MX66_OCTAL_READ_CFG_REG_2_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_8_LINES;
+    sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
+    sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_ENABLE;
+    sCommand.Address            = addr;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
+    sCommand.DataLength         = 2;
+    sCommand.DummyCycles        = MX66_DUMMY_CLOCK_CYCLES_READ_OCTAL;
+    sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Receive(hxspi, reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    return reg[0];
+}
+
+/**
+ * @brief  SPI-mode WVCR (GD55) — 0x81, 24-bit address (default ADS=0), 1 data byte.
+ */
+static void XSPI_GD55_WriteVolCfg(XSPI_HandleTypeDef *hxspi, uint32_t addr, uint8_t value)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_1_LINE;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
+    sCommand.Instruction        = GD55_WRITE_VOL_CFG_REG_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_1_LINE;
+    sCommand.AddressWidth       = HAL_XSPI_ADDRESS_24_BITS;
+    sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_DISABLE;
+    sCommand.Address            = addr;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_1_LINE;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_DISABLE;
+    sCommand.DataLength         = 1;
+    sCommand.DummyCycles        = 0;
+    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Transmit(hxspi, &value, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+/**
+ * @brief  Verify GD55 responds properly in OPI DTR mode via 8-line RDID (0x9F).
+ */
+static void XSPI_GD55_VerifyOPI(XSPI_HandleTypeDef *hxspi)
+{
+    XSPI_RegularCmdTypeDef sCommand = {0};
+    uint8_t id[4] = {0};
+
+    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
+    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_8_LINES;
+    sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_8_BITS;
+    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
+    sCommand.Instruction        = READ_ID_CMD;
+    sCommand.AddressMode        = HAL_XSPI_ADDRESS_NONE;
+    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
+    sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
+    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
+    sCommand.DataLength         = sizeof(id);
+    sCommand.DummyCycles        = GD55_DUMMY_CLOCK_CYCLES_READ_OCTAL;
+    sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+
+    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (HAL_XSPI_Receive(hxspi, id, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK) {
+        Error_Handler();
+    }
+    if (id[0] != MFI_GD55) {
+        Error_Handler();
+    }
+}
+
+/**
+* @brief  Configure the memory in Octal DTR mode at 200 MHz.
+*         Configures dummy cycles & enters OPI at 50 MHz SPI, switches host
+*         MemoryType safely, verifies OPI link at 50 MHz, ramps XSPI2 to
+*         200 MHz (with DLL calibration wait), then re-verifies at 200 MHz.
 * @param  hxspi: XSPI handle
 * @retval None
 */
 static void XSPI_NOR_OctalDTRModeCfg(XSPI_HandleTypeDef *hxspi)
 {
-    uint8_t reg = 0;
-    XSPI_RegularCmdTypeDef  sCommand = {0};
-    XSPI_AutoPollingTypeDef sConfig  = {0};
-
-    sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
-    sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_1_LINE;
-    sCommand.InstructionWidth    = HAL_XSPI_INSTRUCTION_8_BITS;
-    sCommand.InstructionDTRMode = HAL_XSPI_INSTRUCTION_DTR_DISABLE;
-    sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_DISABLE;
-    sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
-    sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_DISABLE;
-    sCommand.DummyCycles        = 0;
-    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
-    sConfig.MatchMode           = HAL_XSPI_MATCH_MODE_AND;
-    sConfig.AutomaticStop       = HAL_XSPI_AUTOMATIC_STOP_ENABLE;
-    sConfig.IntervalTime        = 0x10;
-
-    /* Step 1: Write Enable (SPI mode, common to both) */
-    sCommand.Instruction = WRITE_ENABLE_CMD;
-    sCommand.DataMode    = HAL_XSPI_DATA_NONE;
-    sCommand.AddressMode = HAL_XSPI_ADDRESS_NONE;
-
-    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
-    /* Step 2: Auto-poll WEL (SPI mode, common to both) */
-    sConfig.MatchMask           = 0x02;
-    sConfig.MatchValue          = 0x02;
-
-    sCommand.Instruction        = READ_STATUS_REG_CMD;
-    sCommand.DataMode           = HAL_XSPI_DATA_1_LINE;
-    sCommand.DataLength         = 1;
-
-    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
-    if (HAL_XSPI_AutoPolling(hxspi, &sConfig, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
     if (xspi_nor_chip == XSPI_NOR_CHIP_MX66)
     {
-        /* ================================================================
-         * MX66: Write Configuration Register 2 (OctaBus)
-         *   Command: 0x72, 32-bit address, value=0x02
-         *   MX66 preserves WEL after config write — WEL polling still works
-         * ================================================================ */
-        sCommand.Instruction  = MX66_WRITE_CFG_REG_2_CMD;
-        sCommand.AddressMode  = HAL_XSPI_ADDRESS_1_LINE;
-        sCommand.AddressWidth = HAL_XSPI_ADDRESS_32_BITS;
-        sCommand.Address      = MX66_CFG_ADDR_IO_MODE;
-        reg = MX66_CFG_VAL_OCTAL_DTR;
+        /* Program CR2 DC=000 (20 dummy cycles, required for 200 MHz DTR). */
+        XSPI_SPI_WriteEnable(hxspi);
+        XSPI_MX66_WriteCfg2(hxspi, MX66_CFG_ADDR_DUMMY_CYCLE, MX66_CFG_VAL_DC_20_CYCLES);
+        HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
 
-        if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        {
+        /* Enter DTR OPI (CR2 DOPI=1). */
+        XSPI_SPI_WriteEnable(hxspi);
+        XSPI_MX66_WriteCfg2(hxspi, MX66_CFG_ADDR_IO_MODE, MX66_CFG_VAL_OCTAL_DTR);
+        HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
+
+        /* Switch XSPI2 MemoryType to MACRONIX safely (without DeInit/XSPIM). */
+        XSPI_SetMemoryTypeSafe(hxspi, HAL_XSPI_MEMTYPE_MACRONIX);
+
+        /* Verify OPI link at 50 MHz before ramping to 200 MHz. */
+        XSPI_AutoPollingMemReady(hxspi);
+        if (XSPI_MX66_ReadCfg2OPI(hxspi, MX66_CFG_ADDR_IO_MODE) != MX66_CFG_VAL_OCTAL_DTR) {
+            Error_Handler();
+        }
+        if ((XSPI_MX66_ReadCfg2OPI(hxspi, MX66_CFG_ADDR_DUMMY_CYCLE) & 0x07U) != MX66_CFG_VAL_DC_20_CYCLES) {
             Error_Handler();
         }
 
-        if (HAL_XSPI_Transmit(hxspi, &reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        {
+        /* Ramp XSPI2 SCLK from 50 MHz to 200 MHz and verify at operating speed. */
+        XSPI_SetClockPrescalerSafe(hxspi, XSPI2_CLK_PRESCALER_RUN);
+        XSPI_AutoPollingMemReady(hxspi);
+        if (XSPI_MX66_ReadCfg2OPI(hxspi, MX66_CFG_ADDR_IO_MODE) != MX66_CFG_VAL_OCTAL_DTR) {
             Error_Handler();
         }
-
-        /* Step 4: Wait for write complete (WIP=0, WEL still set on MX66) */
-        sConfig.MatchMask   = 0x02;  /* WEL */
-        sConfig.MatchValue  = 0x02;
-
-        sCommand.Instruction = READ_STATUS_REG_CMD;
-        sCommand.DataMode    = HAL_XSPI_DATA_1_LINE;
-        sCommand.DataLength  = 1;
     }
     else /* GD55 */
     {
-        /* ================================================================
-         * GD55: Write Volatile Configuration Register (JEDEC Xccela)
-         *   Command: 0x81, 24-bit address (GD55 default 3-byte addr mode),
-         *   value=0xE7.  GD55 clears WEL after config write.
-         * ================================================================ */
-        sCommand.Instruction  = GD55_WRITE_VOL_CFG_REG_CMD;
-        sCommand.AddressMode  = HAL_XSPI_ADDRESS_1_LINE;
-        sCommand.AddressWidth = HAL_XSPI_ADDRESS_24_BITS;
-        sCommand.Address      = GD55_CFG_ADDR_IO_MODE;
-        reg = GD55_CFG_VAL_OCTAL_DTR_DQS;
+        /* Program VCR Byte<1> = 0x10 (16 dummy cycles, required for 200 MHz DTR). */
+        XSPI_SPI_WriteEnable(hxspi);
+        XSPI_GD55_WriteVolCfg(hxspi, GD55_CFG_ADDR_DUMMY_CYCLE, GD55_CFG_VAL_DC_16_CYCLES);
+        HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
 
-        if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        {
-            Error_Handler();
-        }
+        /* Enter Octal DTR with DQS (VCR Byte<0> = 0xE7). MemoryType stays MICRON. */
+        XSPI_SPI_WriteEnable(hxspi);
+        XSPI_GD55_WriteVolCfg(hxspi, GD55_CFG_ADDR_IO_MODE, GD55_CFG_VAL_OCTAL_DTR_DQS);
+        HAL_Delay(MEMORY_CFG_WRITE_DELAY_MS);
 
-        if (HAL_XSPI_Transmit(hxspi, &reg, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        {
-            Error_Handler();
-        }
+        /* Verify OPI link at 50 MHz before ramping to 200 MHz. */
+        XSPI_AutoPollingMemReady(hxspi);
+        XSPI_GD55_VerifyOPI(hxspi);
 
-        /* Step 4: Wait for write complete (WIP=0, GD55 clears WEL) */
-        sConfig.MatchMask   = 0x01;  /* WIP */
-        sConfig.MatchValue  = 0x00;
-
-        sCommand.Instruction = READ_STATUS_REG_CMD;
-        sCommand.DataMode    = HAL_XSPI_DATA_1_LINE;
-        sCommand.DataLength  = 1;
-    }
-
-    if (HAL_XSPI_Command(hxspi, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
-    if (HAL_XSPI_AutoPolling(hxspi, &sConfig, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-    {
-        Error_Handler();
+        /* Ramp XSPI2 SCLK from 50 MHz to 200 MHz and verify at operating speed. */
+        XSPI_SetClockPrescalerSafe(hxspi, XSPI2_CLK_PRESCALER_RUN);
+        XSPI_AutoPollingMemReady(hxspi);
+        XSPI_GD55_VerifyOPI(hxspi);
     }
 }
 
@@ -959,7 +1110,7 @@ int32_t XSPI_NOR_EnableMemoryMappedMode(void)
     sCommand.Instruction   = page_prog_cmd;
     sCommand.DataMode      = HAL_XSPI_DATA_8_LINES;
     sCommand.DataLength    = 1;
-    sCommand.DQSMode       = HAL_XSPI_DQS_ENABLE;
+    sCommand.DQSMode       = HAL_XSPI_DQS_DISABLE;
 
     if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
     {
@@ -1094,7 +1245,13 @@ void XSPI_NOR_ResetAndDeInit(void)
         HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
     }
 
-    /* De-initialize XSPI2 (clocks off, GPIOs de-init, IRQ disable) */
+    /* Ensure reset command has shifted out before waiting tREADY2/tRST. */
+    XSPI_WaitNotBusy(&hxspi2, HAL_XSPI_TIMEOUT_DEFAULT_VALUE);
+    /* MX tREADY2 / GD tRST: ≥40 us from idle read/decode path */
+    HAL_Delay(MEMORY_SWRESET_DELAY_MS);
+
+    /* De-initialize XSPI2 (clocks off, Port2 GPIOs de-init, IRQ disable).
+     * MspDeInit keeps XSPIM clock if XSPI1/PSRAM is still enabled. */
     if (HAL_XSPI_DeInit(&hxspi2) != HAL_OK) {
         Error_Handler();
     }
@@ -1118,7 +1275,7 @@ int32_t XSPI_NOR_Erase4K(uint32_t EraseAddr)
     sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
     sCommand.DataMode           = HAL_XSPI_DATA_NONE;
     sCommand.DummyCycles        = 0;
-    sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+    sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
 
     if (chip == XSPI_NOR_CHIP_MX66) {
         sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_16_BITS;
@@ -1144,8 +1301,14 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
     uint32_t current_addr = WriteAddr;
     uint32_t bytes_left = Size;
     uint32_t chunk;
+    uint8_t page_buf[XSPI_PAGE_SIZE];
     XSPI_RegularCmdTypeDef sCommand = {0};
     XSPI_NOR_ChipType chip = xspi_nor_chip;
+
+    if (Size == 0U)
+        return 0;
+    if (pData == NULL)
+        return -1;
 
     while (bytes_left > 0)
     {
@@ -1153,6 +1316,26 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         chunk = XSPI_PAGE_SIZE - (current_addr % XSPI_PAGE_SIZE);
         if (chunk > bytes_left)
             chunk = bytes_left;
+
+        /* Octal DTR mode (especially MX66 MACRONIX 16-bit byte-pair DTR with
+         * DQS disabled on writes) requires 2-byte aligned address and even
+         * DataLength; an odd transfer leaves XSPI stuck in BUSY=1 until
+         * timeout. Pad leading/trailing odd edge with 0xFF (no-op on NOR). */
+        uint32_t pad_head = current_addr & 1U;
+        uint32_t pad_tail = (pad_head + chunk) & 1U;
+        uint32_t tx_addr  = current_addr - pad_head;
+        uint32_t tx_len   = pad_head + chunk + pad_tail;
+        const uint8_t *tx_ptr = pData;
+
+        if (pad_head != 0U || pad_tail != 0U)
+        {
+            if (pad_head != 0U)
+                page_buf[0] = 0xFFU;
+            memcpy(&page_buf[pad_head], pData, chunk);
+            if (pad_tail != 0U)
+                page_buf[pad_head + chunk] = 0xFFU;
+            tx_ptr = page_buf;
+        }
 
         // 1. Enable write
         XSPI_WriteEnable(&hxspi2);
@@ -1163,13 +1346,13 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         sCommand.AddressMode        = HAL_XSPI_ADDRESS_8_LINES;
         sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
         sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_ENABLE;
-        sCommand.Address            = current_addr;
+        sCommand.Address            = tx_addr;
         sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
         sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
         sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
-        sCommand.DataLength         = chunk;
+        sCommand.DataLength         = tx_len;
         sCommand.DummyCycles        = 0;
-        sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
+        sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
 
         if (chip == XSPI_NOR_CHIP_MX66) {
             sCommand.InstructionWidth   = HAL_XSPI_INSTRUCTION_16_BITS;
@@ -1182,11 +1365,17 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         }
 
         if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
             return -1;
+        }
 
         // 3. Send data
-        if (HAL_XSPI_Transmit(&hxspi2, (uint8_t *)pData, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        if (HAL_XSPI_Transmit(&hxspi2, (uint8_t *)tx_ptr, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
             return -2;
+        }
 
         // 4. Wait for write completion
         XSPI_AutoPollingMemReady(&hxspi2);
@@ -1204,16 +1393,19 @@ int32_t XSPI_NOR_Read(uint8_t *pData, uint32_t ReadAddr, uint32_t Size)
     XSPI_RegularCmdTypeDef sCommand = {0};
     XSPI_NOR_ChipType chip = xspi_nor_chip;
 
+    if (Size == 0U)
+        return 0;
+    if (pData == NULL)
+        return -1;
+
     sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
     sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_8_LINES;
     sCommand.AddressMode        = HAL_XSPI_ADDRESS_8_LINES;
     sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
     sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_ENABLE;
-    sCommand.Address            = ReadAddr;
     sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
     sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
     sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
-    sCommand.DataLength         = Size;
     sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
 
     if (chip == XSPI_NOR_CHIP_MX66) {
@@ -1228,11 +1420,61 @@ int32_t XSPI_NOR_Read(uint8_t *pData, uint32_t ReadAddr, uint32_t Size)
         sCommand.DummyCycles        = GD55_DUMMY_CLOCK_CYCLES_READ;
     }
 
-    if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        return -1;
+    /* Fast path: already 2-byte aligned address and even length */
+    if (((ReadAddr & 1U) == 0U) && ((Size & 1U) == 0U))
+    {
+        sCommand.Address    = ReadAddr;
+        sCommand.DataLength = Size;
 
-    if (HAL_XSPI_Receive(&hxspi2, pData, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        return -2;
+        if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -1;
+        }
+
+        if (HAL_XSPI_Receive(&hxspi2, pData, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -2;
+        }
+
+        return 0;
+    }
+
+    /* Odd address or odd length: transfer 2-byte aligned chunks in Octal DTR
+     * so MACRONIX DTR byte-pair sequencing never misaligns or stalls. */
+    uint8_t rx_buf[XSPI_PAGE_SIZE];
+    uint32_t cur_addr = ReadAddr;
+    uint32_t left     = Size;
+    uint8_t *dst      = pData;
+
+    while (left > 0U)
+    {
+        uint32_t head     = cur_addr & 1U;
+        uint32_t max_copy = (uint32_t)sizeof(rx_buf) - 2U;
+        uint32_t copy_len = (left < max_copy) ? left : max_copy;
+        uint32_t rx_len   = (head + copy_len + 1U) & ~1U;
+
+        sCommand.Address    = cur_addr - head;
+        sCommand.DataLength = rx_len;
+
+        if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -1;
+        }
+
+        if (HAL_XSPI_Receive(&hxspi2, rx_buf, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -2;
+        }
+
+        memcpy(dst, &rx_buf[head], copy_len);
+        cur_addr += copy_len;
+        dst      += copy_len;
+        left     -= copy_len;
+    }
 
     return 0;
 }

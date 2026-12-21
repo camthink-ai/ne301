@@ -1,0 +1,3 @@
+# Images handed to the boot ROM and to the OpenBootloader: never touched by line ending conversion
+*.stm32 binary
+*.bin binary

@@ -292,6 +292,30 @@ aicam_result_t communication_get_interface_status(const char *if_name,
 aicam_bool_t communication_is_interface_connected(const char *if_name);
 
 /**
+ * @brief Whether auto-reconnect is armed for a netif (link_lost / boot_retry).
+ */
+aicam_bool_t communication_if_is_auto_reconnecting(const char *if_name);
+
+/**
+ * @brief Whether auto-reconnect is armed for a communication type
+ *        (cellular covers both "4g" and "ue").
+ */
+aicam_bool_t communication_type_is_auto_reconnecting(communication_type_t type);
+
+/**
+ * @brief True if any uplink type is mid auto-reconnect / boot retry.
+ *        Type switch must not run until the user cancels (or it recovers).
+ */
+aicam_bool_t communication_any_auto_reconnecting(void);
+
+/**
+ * @brief User/UI cancel: clear link_lost/boot_retry and (for WiFi) hold off
+ *        auto-join briefly so an in-flight try_connect yields. Hold expires
+ *        with connection_timeout_ms; a later real LINK_DOWN re-arms retry.
+ */
+aicam_result_t communication_cancel_auto_reconnect(communication_type_t type);
+
+/**
  * @brief Get network interface configuration
  * @param if_name Interface name
  * @param config Buffer to store interface configuration

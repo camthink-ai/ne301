@@ -548,6 +548,12 @@ aicam_result_t mqtt_service_init_ai_result(mqtt_ai_result_t *mqtt_result,
                                            uint32_t inference_time_ms);
 
 /**
+ * @brief Release heap payloads owned by mqtt_ai_result_t.ai_result
+ * @details Pair with mqtt_service_init_ai_result (which deep-copies nn_result).
+ */
+void mqtt_service_release_ai_result(mqtt_ai_result_t *mqtt_result);
+
+/**
  * @brief Helper: Generate unique image ID based on timestamp
  * @param image_id Output buffer for image ID (min 64 bytes)
  * @param prefix Optional prefix for image ID

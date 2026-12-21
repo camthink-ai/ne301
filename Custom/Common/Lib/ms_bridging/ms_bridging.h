@@ -32,7 +32,7 @@ extern "C" {
 #define MS_BR_FREE(ptr)                         hal_mem_free(ptr)
 #define MS_BR_MAX_TICK_VALUE                    (osWaitForever)
 #define MS_BR_GET_TICK_MS()                     osKernelGetTickCount()      // (osKernelGetTickCount() * 1000U / osKernelGetTickFreq())
-#define MS_BR_TICK_DIFF_MS(last, now)           ((now > last) ? (now - last) : (MS_BR_MAX_TICK_VALUE - last + now))
+#define MS_BR_TICK_DIFF_MS(last, now)           ((uint32_t)((uint32_t)(now) - (uint32_t)(last)))
 #define MS_BR_DELAY_MS(ms)                      osDelay(ms)
 #define MS_BR_SEM_CREATE()                      osSemaphoreNew(1, 0, NULL)
 #define MS_BR_SEM_DELETE(sem)                   osSemaphoreDelete((osSemaphoreId_t)sem)
@@ -201,11 +201,15 @@ ms_bridging_handler_t *ms_bridging_init(ms_bridging_send_func_t send_func, ms_br
 /// @param handler bridging handler
 void ms_bridging_deinit(ms_bridging_handler_t *handler);
 
-/// @brief Receive raw data invoke (May be called within the interrupt)
+/// @brief Receive raw data invoke (MUST be called from thread context; uses MS_BR_MALLOC/MS_BR_FREE)
 /// @param handler bridging handler
 /// @param buf receive buffer
 /// @param len receive buffer length
 void ms_bridging_recv(ms_bridging_handler_t *handler, uint8_t *buf, uint16_t len);
+
+/// @brief Wake up ms_bridging_polling() immediately (ISR-safe)
+/// @param handler bridging handler
+void ms_bridging_wakeup(ms_bridging_handler_t *handler);
 
 /// @brief Polling the bridging handler (Traverse notification frames and call notification callbacks)
 /// @param handler bridging handler

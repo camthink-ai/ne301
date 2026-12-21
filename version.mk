@@ -26,7 +26,7 @@
 # Keep MINOR/PATCH/BUILD here as the release line within that generation.
 VERSION_MAJOR  := 4
 VERSION_MINOR  := 3
-VERSION_PATCH  := 1
+VERSION_PATCH  := 2
 # Version suffix (optional, for alpha/beta/rc releases)
 # Examples: alpha, beta, rc1, dev
 # Leave empty for production releases
@@ -74,13 +74,13 @@ endif
 # =============================================================================
 # Set component-specific versions (leave empty to use main version)
 # Format: MAJOR.MINOR.PATCH.BUILD or empty
-FSBL_VERSION_OVERRIDE    := 1.0.3.1
+FSBL_VERSION_OVERRIDE    := 1.0.3.2
 APP_VERSION_OVERRIDE     := 
-WEB_VERSION_OVERRIDE     := 1.5.0.8
+WEB_VERSION_OVERRIDE     := 1.5.1.0
 # Model OTA: $(STEDGEAI_BIT).$(MODEL_VERSION_OVERRIDE) — BIT auto in stedgeai.mk (2.2->2, 3.0->3, 4.0->4)
 # APP major is also set to STEDGEAI_BIT in stedgeai.mk (aligned with MODEL prefix)
 MODEL_VERSION_OVERRIDE   := 0.0.0
-WAKECORE_VERSION_OVERRIDE := 0.2.7.5
+WAKECORE_VERSION_OVERRIDE := 0.2.7.7
 
 # Set component-specific version suffixes
 # - Leave undefined (commented or not set) to inherit main suffix
@@ -104,14 +104,14 @@ WAKECORE_VERSION := $(if $(WAKECORE_VERSION_OVERRIDE),$(WAKECORE_VERSION_OVERRID
 # user to upgrade when a mismatch is detected.
 #
 # NOTE: keep EXPECTED_FSBL_VERSION in sync with FSBL_VERSION_OVERRIDE above.
-EXPECTED_FSBL_VERSION := 1.0.3.1
+EXPECTED_FSBL_VERSION := 1.0.3.2
 
 # Expected WiFi (SiWG917) firmware version.  Must match the .rps bundled under
 # Custom/Common/Lib/SiliconLabs_SDK/firmware/ using the same encoding as the
 # OTA packer: Major.Minor.Patch.(Security*100 + Build)
 # e.g. SiWG917-B.2.15.5.0.0.2  ->  2.15.5.2
 #      SiWG917-B.2.14.5.2.0.7  ->  2.14.5.207
-EXPECTED_WIFI_VERSION := 2.16.5.108
+EXPECTED_WIFI_VERSION := 2.17.6.83
 
 # Determine effective suffix for each component
 # Logic: 

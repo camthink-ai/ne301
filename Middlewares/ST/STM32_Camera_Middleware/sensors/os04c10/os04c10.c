@@ -62,7 +62,8 @@ struct regval {
 };
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
-#define OS04C10_1H_PERIOD_USEC (1000000.0F / 3150 / 30)
+/* Line period @30fps: VTS=1575, HTS doubled for ~728 Mbps/lane MIPI. */
+#define OS04C10_1H_PERIOD_USEC (1000000.0F / 1575 / 30)
 
 /** @defgroup OS04C10_Private_Functions_Prototypes Private Functions Prototypes
   * @{
@@ -155,8 +156,10 @@ int32_t OS04C10_Init(OS04C10_Object_t *pObj, uint32_t Resolution, uint32_t Pixel
     {0x0103, 0x01},
     {0x0301, 0x84},
     {0x0303, 0x01},
+    /* VCO kept (~1456 MHz); MIPI_div=2 → ~728 Mbps/lane.
+     * (Do not halve 0x0305 alone — that breaks SOT/SYNC.) */
     {0x0305, 0x5b},
-    {0x0306, 0x00},
+    {0x0306, 0x01},
     {0x0307, 0x17},
     {0x0323, 0x04},
     {0x0324, 0x01},
@@ -168,8 +171,9 @@ int32_t OS04C10_Init(OS04C10_Object_t *pObj, uint32_t Resolution, uint32_t Pixel
     {0x3106, 0x25},
     {0x3107, 0xa1},
     {0x3500, 0x00},
-    {0x3501, 0x04},
-    {0x3502, 0x40},
+    /* Initial long-exp lines for VTS=1575 / 2x line period (~same us as old 0x0440). */
+    {0x3501, 0x02},
+    {0x3502, 0x20},
     {0x3503, 0x88},
     {0x3508, 0x00},
     {0x3509, 0x80},
@@ -409,14 +413,15 @@ int32_t OS04C10_Init(OS04C10_Object_t *pObj, uint32_t Resolution, uint32_t Pixel
     {0x3809, 0x80},
     {0x380a, 0x05},
     {0x380b, 0xf0},
-    {0x380c, 0x04},
-    {0x380d, 0x2e},
-    {0x380e, 0x0c},  //    30fps
-    {0x380f, 0x4e},
-    // {0x380e, 0x18},  //    15fps
-    // {0x380f, 0x9c},
-    // {0x380e, 0x49},  //    5fps
-    // {0x380f, 0xd4},
+    /* HTS 2140 (2x): give MIPI time at 728 Mbps. VTS 1575 keeps 30fps. */
+    {0x380c, 0x08},
+    {0x380d, 0x5c},
+    {0x380e, 0x06},  //    30fps
+    {0x380f, 0x27},
+    // {0x380e, 0x0c},  //    15fps (VTS=3150)
+    // {0x380f, 0x4e},
+    // {0x380e, 0x24},  //    5fps  (VTS=9450)
+    // {0x380f, 0xea},
     {0x3811, 0x09},
     {0x3813, 0x09},
     {0x3814, 0x01},
@@ -438,7 +443,8 @@ int32_t OS04C10_Init(OS04C10_Object_t *pObj, uint32_t Resolution, uint32_t Pixel
     {0x4505, 0x84},
     {0x4809, 0x1e},
     {0x480a, 0x04},
-    {0x4837, 0x0a},
+    /* MIPI UI ≈ 16000/Mbps; 0x0a@1456 → 0x15@728. */
+    {0x4837, 0x15},
     {0x4c00, 0x08},
     {0x4c01, 0x00},
     {0x4c04, 0x00},

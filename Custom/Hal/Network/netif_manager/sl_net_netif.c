@@ -3,6 +3,7 @@
 #include "lwip/etharp.h"
 #include "lwip/dhcp.h"
 #include "lwip/netifapi.h"
+#include "lwip/tcpip.h"
 #include "lwip/ethip6.h"
 #include "lwip/ip6_addr.h"
 #include "lwip/apps/mdns.h"
@@ -172,24 +173,47 @@ static void sl_net_apply_factory_mac(void)
 #if IS_SELF_DHCP_SERVER
 /// Defined below (line ~399); needed early by sl_net_fw_dhcps_compat_check().
 extern struct netif client_netif;
-/// Set when the running NWP firmware predates host-side DHCP server support
-/// (< 2.16.5): the AP then uses the firmware DHCP server instead of lwip dhcps.
+/// Set when the running NWP firmware cannot serve AP clients' DHCP from the
+/// host (see sl_net_fw_needs_nwp_dhcps()): the AP then uses the firmware DHCP
+/// server instead of lwip dhcps.
 static bool sl_net_fw_dhcps_fallback = false;
 /// Set via sl_net_netif_skip_fw_dhcps_compat_check(): STA-only boots (fast
 /// wakeup path, no AP) skip the check. The AP init still checks — it needs
 /// the fallback, so the skip only defers, never disables.
 static bool sl_net_fw_dhcps_check_skip = false;
 
+/// @brief Does this NWP firmware need its own (internal) DHCP server for AP
+///        clients, i.e. can it not serve their DHCP from the host in
+///        dual-stack mode? Two firmware lines qualify:
+///        - older than 2.16.5: host-side DHCP never worked there.
+///        - 2.17.6 (vendor build 2.17.6.0.0.83, WiseConnect build 1428): once
+///          the STA is associated, DHCP packets from AP stations are no longer
+///          forwarded to the host as raw frames; 2.17.5 is fine. Reported to
+///          the vendor. Matched on major.minor.patch so an interim rebuild of
+///          the same line also gets the fallback — drop the clause once a
+///          fixed release is confirmed.
+///        The patch number lives in security_version (the SDK swaps the field
+///        names, see wifi_get_running_version).
+static bool sl_net_fw_needs_nwp_dhcps(const sl_wifi_firmware_version_t *fw)
+{
+    bool older_than_2_16_5 = !(fw->major > 2 || (fw->major == 2 && (fw->minor > 16 || (fw->minor == 16 && fw->security_version >= 5))));
+    bool is_2_17_6 = (fw->major == 2 && fw->minor == 17 && fw->security_version == 6);
+
+    return older_than_2_16_5 || is_2_17_6;
+}
+
 /// @brief One-shot firmware compatibility check for the host DHCP server.
-///        Runs at whichever of AP/STA initializes first. WiFi firmware older
-///        than 2.16.5 cannot serve DHCP from the host (lwip dhcps) — AP
-///        clients would connect but never obtain an IP. Reboot the NWP with
+///        Runs at whichever of AP/STA initializes first. Firmware that cannot
+///        serve DHCP from the host (sl_net_fw_needs_nwp_dhcps()) would leave AP
+///        clients connected but without an IP, so reboot the NWP with
 ///        SL_SI91X_TCP_IP_FEAT_DHCPV4_SERVER added, i.e. fall back to the
 ///        firmware DHCP server like an IS_SELF_DHCP_SERVER==0 build.
 /// @param interface Interface currently being initialized
 /// @return SL_STATUS_OK when usable (fallback applied or not needed)
 static sl_status_t sl_net_fw_dhcps_compat_check(sl_net_interface_t interface)
 {
+    // One-shot per boot: whichever of AP/STA initializes first decides (the
+    // STA-only fast-wakeup path defers it to AP init via the skip flag).
     static bool checked = false;
     sl_wifi_firmware_version_t fw = { 0 };
     sl_status_t status;
@@ -202,26 +226,33 @@ static sl_status_t sl_net_fw_dhcps_compat_check(sl_net_interface_t interface)
         LOG_DRV_WARN("FW version unavailable (0x%lX), keep host DHCP server\r\n", status);
         return SL_STATUS_OK;
     }
-    /* "2.16.5" — the patch number lives in security_version (SDK swaps the
-     * field names, see wifi_get_running_version). */
-    if (fw.major > 2 || (fw.major == 2 && (fw.minor > 16 || (fw.minor == 16 && fw.security_version >= 5)))) {
+    if (!sl_net_fw_needs_nwp_dhcps(&fw)) {
         return SL_STATUS_OK;
     }
 
-    LOG_DRV_WARN("Wi-Fi FW %d.%d.%d < 2.16.5, fall back to firmware DHCP server\r\n",
+    LOG_DRV_WARN("Wi-Fi FW %d.%d.%d cannot serve AP clients' DHCP from the host, fall back to firmware DHCP server\r\n",
                  fw.major, fw.minor, fw.security_version);
-    /* Check deferred to AP init while the STA already brought the device up
-     * (fast-wakeup skip): a bare sl_net_deinit(interface) is not effective
-     * here — sl_wifi_deinit() resets the whole NWP including the live STA
-     * association, and the lwIP client netif would stay registered on a dead
-     * link. Tear the client netif down cleanly first (disconnect, device
-     * deinit, netif remove — same sequence as the recovery thread in
-     * sl_net_thread), reboot the NWP with the server bit, then restore the
-     * STA to its previous state (one-shot check → no recursion). */
+    /* This runs from sl_net_ap_netif_init() / sl_net_client_netif_init(), i.e.
+     * after sl_net_init() returned, so `interface` is flagged initialized and
+     * sl_net_deinit() is a real device deinit. Do NOT swap it for a bare
+     * sl_wifi_deinit(): that tears the driver down but leaves the SDK's
+     * initialized flag set, and the re-init below then fails with
+     * SL_STATUS_ALREADY_INITIALIZED (AP init dead until the next attempt). */
     bool sta_registered = (netif_get_by_index(client_netif.num + 1) == &client_netif);
     netif_state_t sta_state = sl_net_client_netif_state();
-    if (sta_registered) sl_net_client_netif_deinit();
-    else sl_net_deinit(interface);
+    if (sta_registered) {
+        /* Check deferred to AP init while the STA already brought the device
+         * up (fast-wakeup skip): just deinit'ing the device would reset the
+         * whole NWP including the live STA association, and the lwIP client
+         * netif would stay registered on a dead link. Tear the client netif
+         * down cleanly first (disconnect, device deinit, netif remove — same
+         * sequence as the recovery thread in sl_net_thread), reboot the NWP
+         * with the server bit, then restore the STA to its previous state
+         * (one-shot → no recursion). */
+        sl_net_client_netif_deinit();
+    } else {
+        sl_net_deinit(interface);
+    }
 
     device_configuration.boot_config.tcp_ip_feature_bit_map |= SL_SI91X_TCP_IP_FEAT_DHCPV4_SERVER;
     sl_net_fw_dhcps_fallback = true;
@@ -251,9 +282,9 @@ static sl_status_t sl_net_fw_dhcps_compat_check(sl_net_interface_t interface)
 }
 #endif
 
-/// @brief Skip the fw < 2.16.5 DHCP-server compatibility check for STA-only
+/// @brief Skip the DHCP-server compatibility check for STA-only
 ///        boots. Call before any netif init on fast-wakeup paths that never
-///        start the AP: saves the version query (and on old firmware the NWP
+///        start the AP: saves the version query (and on affected firmware the NWP
 ///        deinit/re-init cycle). The check still runs before the AP is
 ///        initialized, so skipping cannot reintroduce the no-IP problem.
 ///        No-op in non-self-DHCP-server builds.
@@ -541,7 +572,14 @@ static const sl_wifi_advanced_scan_configuration_t advanced_scan_configuration =
     .enable_multi_probe = 1,
     .enable_instant_scan = 0
 };
-static uint8_t sl_net_is_recovering = 0;
+/* Written on sl_net_thread, read from reconnect / ctrl paths without always
+ * holding sl_net_mutex — volatile so the flag is not cached across threads. */
+static volatile uint8_t sl_net_is_recovering = 0;
+
+uint8_t sl_net_wifi_is_recovering(void)
+{
+    return sl_net_is_recovering;
+}
 static sl_net_wakeup_mode_t remote_wakeup_mode = WAKEUP_MODE_NORMAL;
 static int global_scan_result_count = 0;
 static osSemaphoreId_t wifi_scan_sem = NULL;
@@ -550,6 +588,7 @@ static uint8_t sl_net_async_scan_restore_sta = 0;
 static uint8_t sl_net_async_scan_restore_ap = 0;
 #define SL_NET_SCAN_DISCONNECT_SETTLE_MS  300
 static uint8_t sl_net_get_channel_from_scan_result(const char *ssid, size_t length);
+static uint8_t sl_net_ap_current_channel(void);
 
 static sl_status_t sl_net_client_scan_callback_handler(sl_wifi_event_t event,
                                                        sl_wifi_scan_result_t *result,
@@ -580,6 +619,19 @@ static void sl_net_scan_async_restore_links(void)
     sl_net_async_scan_restore_ap = 0;
 }
 
+static uint8_t sl_net_ap_current_channel(void)
+{
+    sl_wifi_channel_t channel = { 0 };
+
+    if (sl_net_ap_netif_state() == NETIF_STATE_UP &&
+        sl_wifi_get_channel(SL_WIFI_AP_2_4GHZ_INTERFACE, &channel) == SL_STATUS_OK &&
+        channel.channel != 0) {
+        wifi_ap_profile.config.channel.channel = channel.channel;
+        return (uint8_t)channel.channel;
+    }
+    return (uint8_t)wifi_ap_profile.config.channel.channel;
+}
+
 static sl_status_t sl_net_prepare_extended_scan(void *scan_arg)
 {
     sl_status_t status = sl_wifi_set_advanced_scan_configuration(&advanced_scan_configuration);
@@ -594,6 +646,26 @@ static sl_status_t sl_net_prepare_extended_scan(void *scan_arg)
     return sl_wifi_start_scan(SL_WIFI_CLIENT_INTERFACE, NULL, &default_wifi_scan_cfg);
 }
 
+/* SoftAP stays up: ACTIVE scan limited to the softAP's channel. SDK still
+ * documents concurrent STA/AP as same-channel-only; with the AP beaconing we
+ * cannot leave that channel, so this is the keep-web-alive reconnect scan. */
+static sl_status_t sl_net_prepare_same_channel_scan(void *scan_arg, uint8_t ap_ch)
+{
+    sl_wifi_scan_configuration_t cfg = default_wifi_scan_cfg;
+
+    if (ap_ch < 1 || ap_ch > 14) {
+        return SL_STATUS_INVALID_PARAMETER;
+    }
+    cfg.type = SL_WIFI_SCAN_TYPE_ACTIVE;
+    cfg.channel_bitmap_2g4 = (uint16_t)(1u << (ap_ch - 1));
+    sl_wifi_set_scan_callback(sl_net_client_scan_callback_handler, scan_arg);
+    if (wifi_scan_sem != NULL) {
+        (void)osSemaphoreAcquire(wifi_scan_sem, 0);
+    }
+    now_scan_type = SL_WIFI_SCAN_TYPE_ACTIVE;
+    return sl_wifi_start_scan(SL_WIFI_CLIENT_INTERFACE, NULL, &cfg);
+}
+
 static int sl_net_acquire_scan_results(uint32_t timeout_ms)
 {
     if (wifi_scan_sem == NULL) {
@@ -605,11 +677,11 @@ static int sl_net_acquire_scan_results(uint32_t timeout_ms)
     return (wifi_storage_scan_result.scan_count > 0) ? SL_STATUS_OK : SL_STATUS_FAIL;
 }
 
-static void sl_net_pause_links_for_scan(bool sta_link_up, bool ap_link_up)
+static void sl_net_pause_links_for_scan(bool sta_link_up, bool ap_link_up, bool tear_ap)
 {
     sl_wifi_channel_t channel = { 0 };
 
-    if (ap_link_up) {
+    if (ap_link_up && tear_ap) {
         if (sl_wifi_get_channel(SL_WIFI_AP_2_4GHZ_INTERFACE, &channel) == SL_STATUS_OK) {
             wifi_ap_profile.config.channel.channel = channel.channel;
         }
@@ -1070,9 +1142,11 @@ static int sl_net_set_client_link_up(sl_net_wifi_client_profile_t *profile)
 #endif /* LWIP_IPV6 */
     } else if (SL_IP_MANAGEMENT_DHCP == profile->ip.mode) {
 #if LWIP_IPV4 && LWIP_DHCP
+        LOCK_TCPIP_CORE();
         ip_addr_set_zero_ip4(&(client_netif.ip_addr));
         ip_addr_set_zero_ip4(&(client_netif.netmask));
         ip_addr_set_zero_ip4(&(client_netif.gw));
+        UNLOCK_TCPIP_CORE();
 
         osEventFlagsClear(sl_net_events, SL_NET_EVENT_FIRMWARE_ERROR);
         err = netifapi_dhcp_start(&client_netif);
@@ -1171,10 +1245,10 @@ sl_status_t sl_net_wifi_client_up(sl_net_interface_t interface, sl_net_profile_i
     }
 
     /* Set join feature bitmap */
-    uint8_t join_feature_bitmap = 0;
-    sl_si91x_get_join_configuration(SL_WIFI_CLIENT_INTERFACE, &join_feature_bitmap);
-    join_feature_bitmap |= SL_WIFI_JOIN_FEAT_QUICK_JOIN;
-    sl_si91x_set_join_configuration(SL_WIFI_CLIENT_INTERFACE, join_feature_bitmap);
+    // uint8_t join_feature_bitmap = 0;
+    // sl_si91x_get_join_configuration(SL_WIFI_CLIENT_INTERFACE, &join_feature_bitmap);
+    // join_feature_bitmap |= SL_WIFI_JOIN_FEAT_QUICK_JOIN;
+    // sl_si91x_set_join_configuration(SL_WIFI_CLIENT_INTERFACE, join_feature_bitmap);
 
     // do {
         status = sl_wifi_connect(SL_WIFI_CLIENT_INTERFACE, &wifi_client_profile.config, 18000);
@@ -1401,33 +1475,49 @@ int sl_net_client_netif_up(void)
 /// @brief Extended version of network interface activation function (automatically switch AP channel before connecting STA)
 /// @param None
 /// @return Error code
+/// @details Concurrent softAP+STA share one radio channel. Only bounce the
+///          softAP when a *scan* result shows the STA SSID on a different
+///          channel. Auto-reconnect often has an empty/stale scan cache
+///          (channel==0); the old path still did ap_down → connect(fail
+///          NO_AP_FOUND) → ap_up every retry, which tore down DHCPS and made
+///          the web UI unreachable. Keep the AP up when the channel is
+///          unknown or already aligned — do not bounce on a possibly-stale
+///          known-network profile channel alone.
 static int sl_net_client_netif_up_ex(void)
 {
     int ret = SL_STATUS_FAIL, tmp_ret = SL_STATUS_FAIL;
-    uint8_t channel = 0, try_times = 0;
+    uint8_t scan_ch = 0, try_times = 0;
     netif_state_t ap_state = NETIF_STATE_DEINIT;
+    uint8_t ap_ch;
 
     ap_state = sl_net_ap_netif_state();
-    channel = sl_net_get_channel_from_scan_result((const char *)wifi_client_profile.config.ssid.value, wifi_client_profile.config.ssid.length);
-    if ((channel != 0 && channel == wifi_ap_profile.config.channel.channel) || ap_state != NETIF_STATE_UP) {
-        // Same channel or AP not started, connect directly
-        wifi_client_profile.config.channel.channel = channel;
-        ret = sl_net_client_netif_up();
-    } else {
-        // Different channel and AP is started, need to switch channel or close AP first
+    scan_ch = sl_net_get_channel_from_scan_result((const char *)wifi_client_profile.config.ssid.value,
+                                                  wifi_client_profile.config.ssid.length);
+    ap_ch = (uint8_t)wifi_ap_profile.config.channel.channel;
+
+    if (ap_state == NETIF_STATE_UP && scan_ch != 0 && scan_ch != ap_ch) {
+        /* Scan proves a different channel: softAP must re-home onto it. */
         sl_net_ap_netif_down();
-        if (channel != 0) {
-            wifi_ap_profile.config.channel.channel = channel;
+        wifi_ap_profile.config.channel.channel = scan_ch;
+        wifi_client_profile.config.channel.channel = scan_ch;
+        try_times = 0;
+        do {
+            tmp_ret = sl_net_ap_netif_up();
+        } while (tmp_ret != SL_STATUS_OK && try_times++ < 3);
+        ret = sl_net_client_netif_up();
+        if (tmp_ret != SL_STATUS_OK) {
+            try_times = 0;
             do {
                 tmp_ret = sl_net_ap_netif_up();
-            } while (tmp_ret != 0 && try_times++ < 3);
+            } while (tmp_ret != SL_STATUS_OK && try_times++ < 3);
+        }
+    } else {
+        /* SoftAP stays up (or is not running). Prefer a fresh scan channel
+         * when available; otherwise leave the profile channel as configured. */
+        if (scan_ch != 0) {
+            wifi_client_profile.config.channel.channel = scan_ch;
         }
         ret = sl_net_client_netif_up();
-        if (channel == 0) {
-            do {
-                tmp_ret = sl_net_ap_netif_up();
-            } while (tmp_ret != 0 && try_times++ < 3);
-        }
     }
 
     return ret;
@@ -1774,8 +1864,9 @@ int sl_net_start_scan(wireless_scan_callback_t callback)
     }
     ap_link_up = (sl_net_ap_netif_state() == NETIF_STATE_UP);
 
+    /* Async/web scans always use full-channel (tear softAP). */
     if (sta_link_up || ap_link_up) {
-        sl_net_pause_links_for_scan(sta_link_up, ap_link_up);
+        sl_net_pause_links_for_scan(sta_link_up, ap_link_up, true);
         sl_net_async_scan_restore_sta = sta_link_up;
         sl_net_async_scan_restore_ap = ap_link_up;
     }
@@ -1804,11 +1895,18 @@ wireless_scan_result_t *sl_net_get_strorage_scan_result(void)
 
 int sl_net_update_strorage_scan_result(uint32_t timeout_ms)
 {
+    return sl_net_update_strorage_scan_result_mode(timeout_ms, 1);
+}
+
+int sl_net_update_strorage_scan_result_mode(uint32_t timeout_ms, int full_channel)
+{
     int ret = 0;
     netif_state_t ap_state = NETIF_STATE_DEINIT;
     netif_state_t client_state = NETIF_STATE_DEINIT;
     bool sta_link_up = false;
     bool ap_link_up = false;
+    bool tear_ap = true;
+    uint8_t ap_ch = 0;
 
     if (wifi_scan_sem == NULL) {
         wifi_scan_sem = osSemaphoreNew(1, 0, NULL);
@@ -1823,27 +1921,85 @@ int sl_net_update_strorage_scan_result(uint32_t timeout_ms)
         if (wifi_storage_scan_result.scan_info == NULL) return SL_STATUS_ALLOCATION_FAILED;
     }
 
+    osMutexAcquire(sl_net_mutex, osWaitForever);
     ap_state = sl_net_ap_netif_state();
     client_state = sl_net_client_netif_state();
-    if (client_state == NETIF_STATE_DEINIT) return SL_STATUS_INVALID_STATE;
+    if (client_state == NETIF_STATE_DEINIT) {
+        osMutexRelease(sl_net_mutex);
+        return SL_STATUS_INVALID_STATE;
+    }
 
     sta_link_up = (client_state == NETIF_STATE_UP);
     ap_link_up = (ap_state == NETIF_STATE_UP);
+    ap_ch = sl_net_ap_current_channel();
 
-    osMutexAcquire(sl_net_mutex, osWaitForever);
-    if (sta_link_up || ap_link_up) {
-        sl_net_pause_links_for_scan(sta_link_up, ap_link_up);
+    /* Same-channel keep-AP only when softAP is up on a known channel.
+     * Otherwise fall back to full (tear AP / all channels). */
+    tear_ap = full_channel || !ap_link_up || ap_ch < 1 || ap_ch > 14;
+
+    if (sta_link_up || (ap_link_up && tear_ap)) {
+        sl_net_pause_links_for_scan(sta_link_up, ap_link_up, tear_ap);
     }
 
-    ret = sl_net_prepare_extended_scan(&wifi_storage_scan_result);
+    if (tear_ap) {
+        ret = sl_net_prepare_extended_scan(&wifi_storage_scan_result);
+    } else {
+        LOG_DRV_INFO("same-channel scan on ch%u (softAP stays up)\r\n", (unsigned)ap_ch);
+        ret = sl_net_prepare_same_channel_scan(&wifi_storage_scan_result, ap_ch);
+    }
     if (ret == SL_STATUS_OK || ret == SL_STATUS_IN_PROGRESS) {
         ret = sl_net_acquire_scan_results(timeout_ms);
     }
 
-    if (sta_link_up || ap_link_up) {
-        sl_net_restore_links_after_scan(sta_link_up, ap_link_up);
+    if (sta_link_up || (ap_link_up && tear_ap)) {
+        sl_net_restore_links_after_scan(sta_link_up, ap_link_up && tear_ap);
     }
 
+    osMutexRelease(sl_net_mutex);
+    return ret;
+}
+
+int sl_net_ap_align_to_channel(uint8_t channel)
+{
+    int ret = SL_STATUS_OK;
+    uint8_t cur;
+    uint8_t try_times = 0;
+
+    if (channel < 1 || channel > 14) {
+        return SL_STATUS_INVALID_PARAMETER;
+    }
+
+    osMutexAcquire(sl_net_mutex, osWaitForever);
+    if (sl_net_ap_netif_state() != NETIF_STATE_UP) {
+        /* SoftAP down: stash desired channel for the next bring-up. */
+        wifi_ap_profile.config.channel.channel = channel;
+        osMutexRelease(sl_net_mutex);
+        return SL_STATUS_OK;
+    }
+
+    /* Read live channel BEFORE writing the target into the profile.
+     * sl_net_ap_current_channel() falls back to the profile when
+     * sl_wifi_get_channel fails / returns 0 — writing first made that
+     * path falsely report "already aligned". */
+    cur = sl_net_ap_current_channel();
+    if (cur == channel) {
+        osMutexRelease(sl_net_mutex);
+        return SL_STATUS_OK;
+    }
+
+    LOG_DRV_INFO("softAP re-home ch%u -> ch%u\r\n", (unsigned)cur, (unsigned)channel);
+    wifi_ap_profile.config.channel.channel = channel;
+    sl_net_ap_netif_down();
+    do {
+        ret = sl_net_ap_netif_up();
+    } while (ret != SL_STATUS_OK && try_times++ < 3);
+    if (ret != SL_STATUS_OK) {
+        /* Leave profile on the previous channel so a later align retry
+         * (and get_info) still reflect the live softAP, not the failed
+         * target. Best-effort restore of the old beacon. */
+        wifi_ap_profile.config.channel.channel = cur;
+        (void)sl_net_ap_netif_up();
+    }
     osMutexRelease(sl_net_mutex);
     return ret;
 }
@@ -1927,7 +2083,7 @@ sl_status_t sl_net_wifi_ap_up(sl_net_interface_t interface, sl_net_profile_id_t 
 
 #if IS_TCP_IP_DUAL_MODE
     /* Firmware-side AP IP configuration whenever the host lwip dhcps is not
-     * in charge: IS_SELF_DHCP_SERVER==0 builds, or the fw < 2.16.5 fallback
+     * in charge: IS_SELF_DHCP_SERVER==0 builds, or the firmware-DHCP fallback
      * flagged by sl_net_fw_dhcps_compat_check(). The firmware then also runs
      * its own DHCP server for AP clients. */
     if ((IS_SELF_DHCP_SERVER == 0)
@@ -1974,7 +2130,7 @@ sl_status_t sl_net_wifi_ap_up(sl_net_interface_t interface, sl_net_profile_id_t 
                                     &gateway);
     LOG_DRV_DEBUG(NETIF_NAME_STR_FMT " ip: %s\r\n", NETIF_NAME_PARAMETER(&ap_netif), ip4addr_ntoa((const ip4_addr_t *)&ap_netif.ip_addr));
 #if IS_SELF_DHCP_SERVER
-    /* fw < 2.16.5 fallback: the firmware DHCP server owns the leases; don't
+    /* Firmware-DHCP fallback: the firmware DHCP server owns the leases; don't
      * run a second (host) DHCP server on the same interface. */
     if (err == ERR_OK && !sl_net_fw_dhcps_fallback) dhcps_start(&ap_netif);
 #endif
@@ -2165,6 +2321,7 @@ static sl_status_t ap_connected_event_handler(sl_wifi_event_t event, void *data,
     }
 #endif
     nm_report_ap_client_event(NETIF_AP_CLIENT_CONNECTED, mac_address->octet);
+    nm_report_netif_event(NETIF_NAME_WIFI_AP, NETIF_EVT_AP_STA_CONNECTED, mac_address->octet);
 
     return SL_STATUS_OK;
 }
@@ -2191,6 +2348,7 @@ static sl_status_t ap_disconnected_event_handler(sl_wifi_event_t event, void *da
     }
 #endif
     nm_report_ap_client_event(NETIF_AP_CLIENT_DISCONNECTED, mac_address->octet);
+    nm_report_netif_event(NETIF_NAME_WIFI_AP, NETIF_EVT_AP_STA_DISCONNECTED, mac_address->octet);
 
     return SL_STATUS_OK;
 }
@@ -2405,18 +2563,16 @@ int sl_net_ap_netif_config(netif_config_t *netif_cfg)
     wifi_ap_profile.config.maximum_clients = netif_cfg->wireless_cfg.max_client_num;
     wifi_ap_profile.config.ssid.length = strlen(netif_cfg->wireless_cfg.ssid);
     memcpy(wifi_ap_profile.config.ssid.value, netif_cfg->wireless_cfg.ssid, wifi_ap_profile.config.ssid.length);
-    // wifi_ap_credential.data_length = strlen(netif_cfg->wireless_cfg.pw);
-    // currently, the AP interface does not support password setting, so the security mode is set to open. The password setting function will be supported in the future.
-    // if (wifi_ap_credential.data_length < 8) {
+    wifi_ap_credential.data_length = strlen(netif_cfg->wireless_cfg.pw);
+    if (wifi_ap_credential.data_length < 8) {
         wifi_ap_profile.config.security = SL_WIFI_OPEN;
         wifi_ap_profile.config.credential_id = SL_WIFI_NO_CREDENTIAL_ID;
-    // } else {
-    //     memcpy(wifi_ap_credential.data, netif_cfg->wireless_cfg.pw, wifi_ap_credential.data_length);
-    //     wifi_ap_profile.config.security = (sl_wifi_security_t)netif_cfg->wireless_cfg.security;
-    //     wifi_ap_profile.config.credential_id = SL_NET_DEFAULT_WIFI_AP_CREDENTIAL_ID;
-    // }
-    // wifi_ap_profile.config.encryption = (sl_wifi_encryption_t)netif_cfg->wireless_cfg.encryption;
-    wifi_ap_profile.config.encryption = WIRELESS_DEFAULT_ENCRYPTION;
+    } else {
+        memcpy(wifi_ap_credential.data, netif_cfg->wireless_cfg.pw, wifi_ap_credential.data_length);
+        wifi_ap_profile.config.security = (sl_wifi_security_t)netif_cfg->wireless_cfg.security;
+        wifi_ap_profile.config.credential_id = SL_NET_DEFAULT_WIFI_AP_CREDENTIAL_ID;
+    }
+    wifi_ap_profile.config.encryption = (sl_wifi_encryption_t)netif_cfg->wireless_cfg.encryption;
     wifi_ap_profile.config.channel.channel = netif_cfg->wireless_cfg.channel;
     
     if (netif_cfg->ip_mode == NETIF_IP_MODE_STATIC) wifi_ap_profile.ip.mode = SL_IP_MANAGEMENT_STATIC_IP;
@@ -2528,7 +2684,7 @@ extern void sl_si91x_host_sim_spi4_dma(uint8_t mode);
 #endif
 void sl_net_thread(void *arg)
 {
-    int event_flag = 0, ret = 0;
+    int event_flag = 0, sta_ret = -1, ap_ret = -1;
     uint8_t try_times = 0;
     sl_status_t status = SL_STATUS_OK;
     netif_state_t ap_state = NETIF_STATE_DEINIT, client_state = NETIF_STATE_DEINIT;
@@ -2544,13 +2700,24 @@ void sl_net_thread(void *arg)
                 client_state = sl_net_client_netif_state();
                 osMutexRelease(sl_net_mutex);
                 LOG_DRV_INFO("Save the current network card status: ap_state = %d, client_state = %d\r\n", ap_state, client_state);
+                /* Firmware recovery tears both netifs down: tell subscribers
+                 * the links are gone (this spot sits between the two mutex
+                 * sections — subscribers take their own locks). LINK_UP is
+                 * reported below if recovery succeeds. */
+                if (client_state == NETIF_STATE_UP) {
+                    nm_report_netif_event(NETIF_NAME_WIFI_STA, NETIF_EVT_LINK_DOWN, NULL);
+                }
+                if (ap_state == NETIF_STATE_UP) {
+                    nm_report_netif_event(NETIF_NAME_WIFI_AP, NETIF_EVT_LINK_DOWN, NULL);
+                }
                 try_times = 0;
+                sta_ret = -1;
+                ap_ret = -1;
+                osMutexAcquire(sl_net_mutex, osWaitForever);
+                sl_net_ap_netif_deinit();
+                sl_net_client_netif_deinit(); 
+                osMutexRelease(sl_net_mutex);
                 do {
-                    ret = 0;
-                    osMutexAcquire(sl_net_mutex, osWaitForever);
-                    sl_net_ap_netif_deinit();
-                    sl_net_client_netif_deinit(); 
-                    osMutexRelease(sl_net_mutex);
                     osDelay(try_times * 500 + 500);
                     osMutexAcquire(sl_net_mutex, osWaitForever);
                 #ifdef SLI_SI91X_SIMULATION_C1C2_ERROR
@@ -2563,30 +2730,57 @@ void sl_net_thread(void *arg)
                     sl_si91x_host_sim_spi4_dma(0);
                 #endif
                     if (client_state > NETIF_STATE_DEINIT) {
-                        ret = sl_net_client_netif_init();
-                        if (ret) goto recover_end;
-                        if (client_state == NETIF_STATE_UP) {
-                            ret = sl_net_client_netif_up();
-                            if (ret) goto recover_end;
+                        if (sta_ret != 0) {
+                            sta_ret = sl_net_client_netif_init();
+                            if (sta_ret == 0 && client_state == NETIF_STATE_UP) {
+                                sta_ret = sl_net_client_netif_up();
+                            }
                         }
+                    } else {
+                        sta_ret = 0;
                     }
                     if (ap_state > NETIF_STATE_DEINIT) {
-                        ret = sl_net_ap_netif_init();
-                        if (ret) goto recover_end;
-                        if (ap_state == NETIF_STATE_UP) {
-                            ret = sl_net_ap_netif_up();
-                            if (ret) goto recover_end;
+                        if (ap_ret != 0) {
+                            ap_ret = sl_net_ap_netif_init();
+                            if (ap_ret == 0 && ap_state == NETIF_STATE_UP) {
+                                ap_ret = sl_net_ap_netif_up();
+                            }
                         }
+                    } else {
+                        ap_ret = 0;
                     }
-                recover_end:
+                    if (sta_ret != 0) {
+                        LOG_DRV_WARN("WIFI STA recovery failed, try %d times, ret = 0x%X", (try_times + 1), sta_ret);
+                        sl_net_client_netif_deinit();
+                    }
+                    if (ap_ret != 0) {
+                        LOG_DRV_WARN("WIFI AP recovery failed, try %d times, ret = 0x%X", (try_times + 1), ap_ret);
+                        sl_net_ap_netif_deinit();
+                    }
                     osMutexRelease(sl_net_mutex);
-                    LOG_DRV_INFO("%dth recovery result: 0x%X", (try_times + 1), ret);
-                } while (++try_times < 10 && ret != 0);
+                } while (++try_times < 10 && (sta_ret != 0 || ap_ret != 0));
                 sl_net_is_recovering = 0;
-                if (ret == 0) {
+                /* Partial recovery counts for routing: if either netif came
+                 * back, re-pick the default interface (the other one may be
+                 * gone). Full success additionally clears the error flag and
+                 * logs OK; otherwise keep the storm-guard below (clear the
+                 * flag too — a re-trigger would tear down the healthy netif
+                 * for another all-or-nothing cycle). */
+                if (sta_ret == 0 || ap_ret == 0) {
                     netif_manager_change_default_if();
+                    /* Self-healed links are back. The driver re-up bypasses
+                     * netif_manager_ctrl, so no IF_UP fires — report the
+                     * recovery explicitly. */
+                    if (sta_ret == 0 && client_state == NETIF_STATE_UP) {
+                        nm_report_netif_event(NETIF_NAME_WIFI_STA, NETIF_EVT_LINK_UP, NULL);
+                    }
+                    if (ap_ret == 0 && ap_state == NETIF_STATE_UP) {
+                        nm_report_netif_event(NETIF_NAME_WIFI_AP, NETIF_EVT_LINK_UP, NULL);
+                    }
+                }
+                if (sta_ret == 0 && ap_ret == 0) {
                     osEventFlagsClear(sl_net_events, SL_NET_EVENT_FIRMWARE_ERROR);
-                	LOG_DRV_INFO("WIFI firmware recovery successful!");
+                    LOG_DRV_INFO("WIFI firmware recovery successful!");
                 } else {
                     /* ponytail: clear FIRMWARE_ERROR on final failure too — the
                      * wait above uses NoClear, so a stale bit re-enters the
@@ -2595,14 +2789,33 @@ void sl_net_thread(void *arg)
                      * drain-loop hot spins). Back off 100ms; only a NEW firmware
                      * error re-triggers recovery. */
                     osEventFlagsClear(sl_net_events, SL_NET_EVENT_FIRMWARE_ERROR);
-                    LOG_DRV_INFO("WIFI firmware recovery failed after %d tries, backoff 100ms", try_times);
+                    LOG_DRV_INFO("WIFI firmware recovery failed after %d tries (sta=0x%X, ap=0x%X), backoff 100ms",
+                                 try_times, sta_ret, ap_ret);
+                    /* Hand STA back to auto-reconnect if we could not restore
+                     * the session recovery started with. LINK_DOWN at start
+                     * already armed link_lost; re-notify in case a raced
+                     * reconnect attempt cleared it on a BUSY/NOT_FOUND path. */
+                    if (sta_ret != 0 && client_state == NETIF_STATE_UP) {
+                        nm_report_netif_event(NETIF_NAME_WIFI_STA, NETIF_EVT_LINK_DOWN, NULL);
+                    }
                     osDelay(100);
                 }
             } else if (event_flag & SL_NET_EVENT_STA_DISCONNECTED) {
+                /* Firmware JOIN-fail often clears the lwIP link before this
+                 * thread runs. Gating the notify on STATE_UP then drops the
+                 * event entirely — no LINK_DOWN, no auto-reconnect. Treat
+                 * any non-DEINIT STA as a session that was lost. Controlled
+                 * downs still suppress reconnect via user_down / stop-mark. */
+                uint8_t notify_link_down = 0;
                 osMutexAcquire(sl_net_mutex, osWaitForever);
                 client_state = sl_net_client_netif_state();
-                if (client_state == NETIF_STATE_UP) {
-                    sl_net_client_netif_down();
+                if (client_state == NETIF_STATE_UP || client_state == NETIF_STATE_DOWN) {
+                    notify_link_down = 1;
+                    if (client_state == NETIF_STATE_UP) {
+                        sl_net_client_netif_down();
+                    }
+                    /* Always re-INIT so a later join is not left with a
+                     * half-torn client after the firmware drop. */
                     status = sli_wifi_send_command(SLI_WIFI_REQ_INIT,
                                                               SLI_WIFI_WLAN_CMD,
                                                               NULL,
@@ -2616,6 +2829,13 @@ void sl_net_thread(void *arg)
                 }
                 osEventFlagsClear(sl_net_events, SL_NET_EVENT_STA_DISCONNECTED);
                 osMutexRelease(sl_net_mutex);
+                /* Router gone / AP dropped us. Report outside sl_net_mutex —
+                 * subscribers take their own locks and may only be poked. */
+                if (notify_link_down) {
+                    LOG_DRV_INFO("WIFI STA disconnect → LINK_DOWN (driver state was %s)",
+                                 client_state == NETIF_STATE_UP ? "up" : "down");
+                    nm_report_netif_event(NETIF_NAME_WIFI_STA, NETIF_EVT_LINK_DOWN, NULL);
+                }
             }
         }
     }

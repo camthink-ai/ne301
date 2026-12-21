@@ -17,7 +17,14 @@
 #include "cJSON.h"
 /* ==================== AI model related definition ==================== */
 #define NN_MAX_INPUT_BUFFER 3
-#define NN_MAX_OUTPUT_BUFFER 5
+/* Must cover the largest model output-tensor count in use: the Yunet face
+ * detector exposes 12 (3 scales x {cls,obj,bbox,kps}). The historical cap
+ * of 5 silently truncated the enumeration, so pp_fd_yunet_ui's
+ * assert(nb_input == 12) fired on the FIRST face inference — inside
+ * model_run's npu_mutex — wedging every later AI run while the watchdog
+ * feeder (independent thread) kept feeding: a "frozen but never resets"
+ * soak hang. 16 matches the face-detection-demo branch. */
+#define NN_MAX_OUTPUT_BUFFER 16
 
 #define NN_MAX_INSTANCES 2
 
@@ -192,8 +199,21 @@ int nn_instance_get_model_info(nn_handle_t handle, nn_model_info_t *model_info);
 * description: inference one frame
 * input: input data, input size, result pointer
 * output: 0 success, -1 failed
+* note: result aliases the live postprocess buffer; valid only until the next
+*       inference on this handle. Prefer nn_instance_inference_frame_owned for
+*       results that outlive the call (capture / persist / MQTT).
 */
 int nn_instance_inference_frame(nn_handle_t handle, uint8_t *input_data, uint32_t input_size, nn_result_t *result);
+
+/*
+* description: inference one frame and deep-copy the result under nn mutex
+* input: input data, input size, result pointer
+* output: 0 success, -1 failed
+* note: *result is heap-owned; caller must nn_result_release() it. Freeze
+*       happens before the inference mutex is released, so the PP buffer
+*       cannot be rewritten mid-copy.
+*/
+int nn_instance_inference_frame_owned(nn_handle_t handle, uint8_t *input_data, uint32_t input_size, nn_result_t *result);
 
 // Thresholds (per instance)
 /*
@@ -252,6 +272,8 @@ int nn_instance_set_callback(nn_handle_t handle, nn_callback_t callback, void *u
 * output: 0 success, -1 failed
 */
 int nn_load_model(const uintptr_t file_ptr);
+/** Last model-load failure reason ("" if none or load succeeded). */
+const char *nn_get_last_error(void);
 
 /*
 * description: unload model
@@ -281,6 +303,14 @@ int nn_get_model_output_buffer(uint8_t **buffer, uint32_t *size);
 */
 int nn_get_model_info(nn_model_info_t *model_info);
 
+/*
+* description: get the loaded model's class-name list as a cJSON string
+*              array (from postprocess_params.class_names in the model
+*              config). Caller owns and must cJSON_Delete the array.
+* output: array (possibly empty), NULL when no model is loaded
+*/
+cJSON* nn_get_model_labels_json(void);
+
 // AI inference control (default instance)
 
 /*
@@ -303,8 +333,24 @@ int nn_stop_inference(void);
 * description: inference one frame with sync mode after model loaded
 * input: input data, input size, result pointer
 * output: 0 success, -1 failed
+* note: shallow result (see nn_instance_inference_frame)
 */
 int nn_inference_frame(uint8_t *input_data, uint32_t input_size, nn_result_t *result);
+
+/*
+* description: owned variant of nn_inference_frame (deep-copy under nn mutex)
+* input: input data, input size, result pointer
+* output: 0 success, -1 failed
+* note: caller must nn_result_release(*result)
+*/
+int nn_inference_frame_owned(uint8_t *input_data, uint32_t input_size, nn_result_t *result);
+
+/*
+* description: byte size the active model expects as nn_inference_frame input
+* input: none
+* output: expected bytes, 0 when no model is loaded
+*/
+uint32_t nn_expected_input_size(void);
 
 /*
 * description: set confidence threshold for postprocess
@@ -366,6 +412,27 @@ int nn_set_callback(nn_callback_t callback, void *user_data);
 */
 int nn_validate_model(const uintptr_t file_ptr);
 
+
+/* ==================== Result ownership ==================== */
+/**
+ * @brief Deep-copy an nn_result_t so payload pointers are owned by *dst
+ * @details Detect arrays, SPE keypoints, and class_name strings are allocated.
+ *          Model-static tables (keypoint_names/connections) stay aliased and
+ *          must not be freed by nn_result_release. ISEG masks are dropped
+ *          (JSON/MQTT only carry mask_size). This helper itself takes no lock;
+ *          for live PP aliases use nn_inference_frame_owned (copies under the
+ *          nn mutex) rather than racing a shallow result after unlock.
+ *          Only call nn_result_release on results produced by this function
+ *          or by nn_inference_frame_owned.
+ * @return 0 on success, -1 on invalid args or OOM (*dst left cleared on failure)
+ */
+int nn_result_deep_copy(nn_result_t *dst, const nn_result_t *src);
+
+/**
+ * @brief Free heap payloads owned by a deep-copied nn_result_t and clear it
+ * @note Must not be used on live postprocess buffers (shallow aliases).
+ */
+void nn_result_release(nn_result_t *result);
 
 /* ==================== JSON creation functions ==================== */
 /**

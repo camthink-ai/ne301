@@ -34,14 +34,17 @@
 
 #define OTA_WRITE_BUF_SIZE 1024
 #define OTA_PRECHECK_DATA_SIZE 2048  // 2KB: 1KB OTA header + 1KB model package header
-#define OTA_TIMEOUT_MS (3 * 60 * 1000)  // idle timeout for OTA upload (no data received)
+#define OTA_TIMEOUT_MS (60 * 1000)   // idle timeout for OTA upload (no data received)
 #define OTA_BUNDLE_TIMEOUT_MS (10 * 60 * 1000)  // idle timeout for a bundle session (gaps between sub-uploads)
 /* ==================== Global Variables ==================== */
-static aicam_bool_t g_ota_upgrade_in_progress = AICAM_FALSE;
-static uint32_t g_ota_last_activity_tick = 0;
-static aicam_bool_t g_ota_stopped_mqtt = AICAM_FALSE;
-static aicam_bool_t g_ota_stopped_camera = AICAM_FALSE;
-static aicam_bool_t g_ota_stopped_ai = AICAM_FALSE;
+static volatile aicam_bool_t g_ota_flash_erasing = AICAM_FALSE;
+static volatile uint32_t g_ota_last_activity_tick = 0;
+static volatile uint32_t g_ota_session_seq = 0;
+static volatile uint32_t g_ota_active_session_id = 0;
+static volatile aicam_bool_t g_ota_stopped_mqtt = AICAM_FALSE;
+static volatile aicam_bool_t g_ota_stopped_camera = AICAM_FALSE;
+static volatile aicam_bool_t g_ota_stopped_ai = AICAM_FALSE;
+static volatile aicam_bool_t g_ota_ai_flash_touched = AICAM_FALSE;
 
 /* ==================== OTA Bundle Session ====================
  * One-click full-upgrade session, orchestrated by the browser:
@@ -118,10 +121,91 @@ typedef struct {
 
     aicam_bool_t failed;
     aicam_bool_t initialized;
+    uint32_t session_id;            // matches g_ota_active_session_id while active
     aicam_bool_t mqtt_was_stopped;  // track if MQTT was stopped for OTA
     aicam_bool_t camera_was_stopped; // track if camera was stopped for OTA
     aicam_bool_t ai_was_stopped;     // track if AI pipeline was stopped for OTA
+    aicam_bool_t ai_flash_touched;   // track if AI model was unloaded / AI flash erased
 } ota_upload_ctx_t;
+
+static void ota_touch_session_activity(uint32_t session_id)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (ota_is_upload_in_progress() && g_ota_active_session_id == session_id) {
+        g_ota_last_activity_tick = osKernelGetTickCount();
+    }
+    if (!primask) {
+        __enable_irq();
+    }
+}
+
+static void ota_restore_stopped_services(aicam_bool_t do_camera,
+                                         aicam_bool_t do_ai,
+                                         aicam_bool_t do_mqtt,
+                                         const char *reason)
+{
+    if (do_camera) {
+        device_service_camera_start();
+        LOG_SVC_INFO("Camera restarted after %s", reason);
+    }
+    if (do_ai) {
+        ai_pipeline_start();
+        LOG_SVC_INFO("AI pipeline restarted after %s", reason);
+    }
+    if (do_mqtt) {
+        mqtt_service_start();
+        LOG_SVC_INFO("MQTT service restarted after %s", reason);
+    }
+}
+
+/**
+ * @brief Atomically claim and restart services stopped by the active OTA session.
+ * @details When expected_session_id != 0, only acts if that session is still
+ *          the active one — preventing a delayed MG_EV_CLOSE on an older zombie
+ *          socket from clearing state or restarting camera during a newer OTA.
+ *          Always restarts in Camera -> AI pipeline -> MQTT order.
+ */
+static void ota_finish_session_and_restore(uint32_t expected_session_id,
+                                           aicam_bool_t want_camera,
+                                           aicam_bool_t want_ai,
+                                           aicam_bool_t want_mqtt,
+                                           const char *reason)
+{
+    aicam_bool_t do_camera = AICAM_FALSE;
+    aicam_bool_t do_ai = AICAM_FALSE;
+    aicam_bool_t do_mqtt = AICAM_FALSE;
+    aicam_bool_t ai_deferred = AICAM_FALSE;
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (expected_session_id == 0 || g_ota_active_session_id == expected_session_id) {
+        ota_set_upload_in_progress(AICAM_FALSE);
+        g_ota_last_activity_tick = 0;
+        g_ota_active_session_id = 0;
+
+        do_camera = (want_camera && g_ota_stopped_camera) ? AICAM_TRUE : AICAM_FALSE;
+        if (g_ota_stopped_ai && g_ota_ai_flash_touched) {
+            ai_deferred = AICAM_TRUE;
+        } else {
+            do_ai = (want_ai && g_ota_stopped_ai) ? AICAM_TRUE : AICAM_FALSE;
+        }
+        do_mqtt = (want_mqtt && g_ota_stopped_mqtt) ? AICAM_TRUE : AICAM_FALSE;
+
+        g_ota_stopped_camera = AICAM_FALSE;
+        g_ota_stopped_ai = AICAM_FALSE;
+        g_ota_stopped_mqtt = AICAM_FALSE;
+        g_ota_ai_flash_touched = AICAM_FALSE;
+    }
+    if (!primask) {
+        __enable_irq();
+    }
+
+    if (ai_deferred) {
+        LOG_SVC_INFO("AI pipeline restart deferred after %s (AI flash updated, awaiting model reload)", reason);
+    }
+    ota_restore_stopped_services(do_camera, do_ai, do_mqtt, reason);
+}
 
 
 /* ==================== Helper Functions ==================== */
@@ -493,15 +577,43 @@ static int process_ota_header(ota_upload_ctx_t *ctx) {
         return 0;
     }
 
-    // 6. start the upgrade
-    if (ctx->direct_mode) {
-        if (ota_upgrade_begin_direct(&ctx->upgrade_handle, ctx->fw_type_param,
-                                     &ctx->fw_header, ctx->direct_addr) != 0) {
-            LOG_SVC_ERROR("upgrade_begin_direct failed (addr=0x%08X)", ctx->direct_addr);
-            return -1;
+    // 6. start the upgrade (blocks synchronously while erasing target partition;
+    //    suppress idle timeout during erase so large 8-16MB AI model erases
+    //    cannot trip OTA_TIMEOUT_MS and restart camera/AI mid-XSPI-erase)
+    if (ctx->fw_type_param == FIRMWARE_AI_1 || ctx->fw_type_param == FIRMWARE_AI_2) {
+        /* Unload the outgoing AI model before erasing AI flash so its XIP weights
+         * and config pointers are never executed against erased/overwritten flash,
+         * and defer AI pipeline restart until /api/v1/model/reload loads the new model. */
+        ai_unload_model();
+        ctx->ai_flash_touched = AICAM_TRUE;
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (g_ota_active_session_id == ctx->session_id) {
+            g_ota_ai_flash_touched = AICAM_TRUE;
         }
-    } else if (ota_upgrade_begin(&ctx->upgrade_handle, ctx->fw_type_param, &ctx->fw_header) != 0) {
-        LOG_SVC_ERROR("upgrade_begin failed");
+        if (!primask) {
+            __enable_irq();
+        }
+    }
+
+    int begin_rc;
+    g_ota_flash_erasing = AICAM_TRUE;
+    if (ctx->direct_mode) {
+        begin_rc = ota_upgrade_begin_direct(&ctx->upgrade_handle, ctx->fw_type_param,
+                                            &ctx->fw_header, ctx->direct_addr);
+    } else {
+        begin_rc = ota_upgrade_begin(&ctx->upgrade_handle, ctx->fw_type_param, &ctx->fw_header);
+    }
+    g_ota_flash_erasing = AICAM_FALSE;
+    ota_touch_session_activity(ctx->session_id);
+    web_server_ap_sleep_timer_reset();
+
+    if (begin_rc != 0) {
+        if (ctx->direct_mode) {
+            LOG_SVC_ERROR("upgrade_begin_direct failed (addr=0x%08X)", ctx->direct_addr);
+        } else {
+            LOG_SVC_ERROR("upgrade_begin failed");
+        }
         return -1;
     }
 
@@ -822,7 +934,7 @@ aicam_result_t ota_bundle_precheck_handler(http_handler_context_t *ctx)
         LOG_SVC_INFO("OTA bundle precheck: taking over stale session (page refresh / re-entry)");
     }
 
-    if (g_ota_upgrade_in_progress) {
+    if (ota_is_upload_in_progress()) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "OTA upload in progress");
     }
 
@@ -1075,7 +1187,7 @@ aicam_result_t ota_bundle_begin_handler(http_handler_context_t *ctx)
                                   "No prechecked bundle (POST bundle/precheck first)");
     }
 
-    if (g_ota_upgrade_in_progress) {
+    if (ota_is_upload_in_progress()) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "OTA upload in progress");
     }
 
@@ -1255,31 +1367,21 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
     if (ev == MG_EV_CLOSE || ev == MG_EV_ERROR) {
         if (ctx) {
             LOG_SVC_INFO("OTA upload cleanup (Event: %d)", ev);
+            uint32_t session_id = ctx->session_id;
             aicam_bool_t mqtt_was_stopped = ctx->mqtt_was_stopped;
             aicam_bool_t camera_was_stopped = ctx->camera_was_stopped;
-            aicam_bool_t ai_was_stopped = ctx->ai_was_stopped;
+            aicam_bool_t ai_was_stopped = (ctx->ai_was_stopped && !ctx->ai_flash_touched) ? AICAM_TRUE : AICAM_FALSE;
             if (ctx->fsbl_stage_buf) {
                 buffer_free(ctx->fsbl_stage_buf);
                 ctx->fsbl_stage_buf = NULL;
             }
             buffer_free(ctx);
             c->fn_data = NULL;
-            g_ota_upgrade_in_progress = AICAM_FALSE;
-            g_ota_stopped_mqtt = AICAM_FALSE;
-            g_ota_stopped_camera = AICAM_FALSE;
-            g_ota_stopped_ai = AICAM_FALSE;
-            if (mqtt_was_stopped) {
-                mqtt_service_start();
-                LOG_SVC_INFO("MQTT service restarted after OTA cleanup");
-            }
-            if (camera_was_stopped) {
-                device_service_camera_start();
-                LOG_SVC_INFO("Camera restarted after OTA cleanup");
-            }
-            if (ai_was_stopped) {
-                ai_pipeline_start();
-                LOG_SVC_INFO("AI pipeline restarted after OTA cleanup");
-            }
+            ota_finish_session_and_restore(session_id,
+                                           camera_was_stopped,
+                                           ai_was_stopped,
+                                           mqtt_was_stopped,
+                                           "OTA cleanup");
         }
         return;
     }
@@ -1309,7 +1411,7 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             return;
         }
 
-        if (g_ota_upgrade_in_progress) {
+        if (ota_is_upload_in_progress()) {
             ota_send_response(c, API_ERROR_INVALID_REQUEST, "OTA already in progress");
             return;
         }
@@ -1351,12 +1453,49 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             g_bundle_session.last_activity = osKernelGetTickCount();
         }
 
+        /* Claim the OTA session atomically BEFORE stopping services:
+         *  - Publishing g_ota_last_activity_tick together with
+         *    g_ota_active_session_id and g_ota_upgrade_in_progress prevents
+         *    ota_check_timeout() from seeing in_progress==TRUE with stale tick==0
+         *    and immediately killing a brand-new upload when uptime > 60s.
+         *  - Marking in_progress==TRUE before stopping AI/Camera blocks
+         *    video_hub_subscribe() / preview_start_handler() from restarting the
+         *    pipeline during the stop + capture-drain window. */
+        uint32_t session_id = 0;
+        {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            if (!ota_is_upload_in_progress()) {
+                session_id = ++g_ota_session_seq;
+                if (session_id == 0) {
+                    session_id = ++g_ota_session_seq;
+                }
+                g_ota_stopped_mqtt = AICAM_FALSE;
+                g_ota_stopped_camera = AICAM_FALSE;
+                g_ota_stopped_ai = AICAM_FALSE;
+                g_ota_ai_flash_touched = AICAM_FALSE;
+                g_ota_last_activity_tick = osKernelGetTickCount();
+                g_ota_active_session_id = session_id;
+                ota_set_upload_in_progress(AICAM_TRUE);
+            }
+            if (!primask) {
+                __enable_irq();
+            }
+        }
+        if (session_id == 0) {
+            buffer_free(ctx);
+            ota_send_response(c, API_ERROR_INVALID_REQUEST, "OTA already in progress");
+            return;
+        }
+
+        ctx->session_id = session_id;
         ctx->initialized = AICAM_TRUE;
         ctx->running_crc32 = 0xFFFFFFFF;
         c->fn_data = ctx;
 
-        LOG_SVC_INFO("OTA Stream Init: type=%d (%s), len=%u",
-                     ctx->fw_type_param, fw_type_str, (unsigned int)ctx->content_length);
+        LOG_SVC_INFO("OTA Stream Init: type=%d (%s), len=%u, session=%lu",
+                     ctx->fw_type_param, fw_type_str, (unsigned int)ctx->content_length,
+                     (unsigned long)session_id);
 
         /* This upload request bypasses web_server_handle_request() (the only
          * place the AP sleep timer is normally refreshed), so touch it here —
@@ -1367,11 +1506,18 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
         // Stop MQTT service during OTA to free up network resources
         // MQTT auto-reconnect can interfere with OTA upload due to network lock contention
         ctx->mqtt_was_stopped = AICAM_FALSE;
-        g_ota_stopped_mqtt = AICAM_FALSE;
         if (mqtt_service_is_running()) {
             if (mqtt_service_stop() == AICAM_OK) {
                 ctx->mqtt_was_stopped = AICAM_TRUE;
-                g_ota_stopped_mqtt = AICAM_TRUE;
+                uint32_t primask = __get_PRIMASK();
+                __disable_irq();
+                if (g_ota_active_session_id == session_id) {
+                    g_ota_stopped_mqtt = AICAM_TRUE;
+                    g_ota_last_activity_tick = osKernelGetTickCount();
+                }
+                if (!primask) {
+                    __enable_irq();
+                }
                 LOG_SVC_INFO("MQTT service stopped for OTA upgrade");
             }
         }
@@ -1379,21 +1525,35 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
         // Stop AI pipeline first (before camera) to avoid race condition where
         // AI node tries to get pipe2 buffer after camera stops producing frames
         ctx->ai_was_stopped = AICAM_FALSE;
-        g_ota_stopped_ai = AICAM_FALSE;
         if (ai_pipeline_is_running()) {
             if (ai_pipeline_stop() == AICAM_OK) {
                 ctx->ai_was_stopped = AICAM_TRUE;
-                g_ota_stopped_ai = AICAM_TRUE;
+                uint32_t primask = __get_PRIMASK();
+                __disable_irq();
+                if (g_ota_active_session_id == session_id) {
+                    g_ota_stopped_ai = AICAM_TRUE;
+                    g_ota_last_activity_tick = osKernelGetTickCount();
+                }
+                if (!primask) {
+                    __enable_irq();
+                }
                 LOG_SVC_INFO("AI pipeline stopped for OTA upgrade");
             }
         }
 
         // Stop camera during OTA to prevent XSPI bus contention during flash erase
         ctx->camera_was_stopped = AICAM_FALSE;
-        g_ota_stopped_camera = AICAM_FALSE;
         if (device_service_camera_stop() == AICAM_OK) {
             ctx->camera_was_stopped = AICAM_TRUE;
-            g_ota_stopped_camera = AICAM_TRUE;
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            if (g_ota_active_session_id == session_id) {
+                g_ota_stopped_camera = AICAM_TRUE;
+                g_ota_last_activity_tick = osKernelGetTickCount();
+            }
+            if (!primask) {
+                __enable_irq();
+            }
             LOG_SVC_INFO("Camera stopped for OTA upgrade (XSPI bus contention prevention)");
         }
 
@@ -1403,6 +1563,14 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             uint32_t wait_start = osKernelGetTickCount();
             while (system_service_capture_in_progress() &&
                    (osKernelGetTickCount() - wait_start) < 30000) {
+                uint32_t primask = __get_PRIMASK();
+                __disable_irq();
+                if (g_ota_active_session_id == session_id) {
+                    g_ota_last_activity_tick = osKernelGetTickCount();
+                }
+                if (!primask) {
+                    __enable_irq();
+                }
                 osDelay(500);
             }
             if (system_service_capture_in_progress()) {
@@ -1412,8 +1580,30 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             }
         }
 
-        g_ota_upgrade_in_progress = AICAM_TRUE;
-        g_ota_last_activity_tick = osKernelGetTickCount();
+        aicam_bool_t session_still_active = AICAM_FALSE;
+        {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            if (ota_is_upload_in_progress() && g_ota_active_session_id == session_id) {
+                g_ota_last_activity_tick = osKernelGetTickCount();
+                session_still_active = AICAM_TRUE;
+            }
+            if (!primask) {
+                __enable_irq();
+            }
+        }
+        if (!session_still_active) {
+            LOG_SVC_WARN("OTA session %lu invalidated during init, restoring services and closing",
+                         (unsigned long)session_id);
+            aicam_bool_t cam = ctx->camera_was_stopped;
+            aicam_bool_t ai = ctx->ai_was_stopped;
+            aicam_bool_t mqtt = ctx->mqtt_was_stopped;
+            buffer_free(ctx);
+            c->fn_data = NULL;
+            c->is_closing = 1;
+            ota_restore_stopped_services(cam, ai, mqtt, "OTA init abort");
+            return;
+        }
 
         // remove the Mongoose HTTP protocol handler, switch to Raw TCP mode
         c->pfn = NULL; 
@@ -1426,18 +1616,32 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
     // data processing (buffer header + write)
     // -----------------------------
     if (ctx && ctx->initialized && !ctx->failed && c->recv.len > 0) {
+        /* Atomically verify this session is still active and refresh its
+         * activity timestamp so ota_check_timeout() cannot expire the session
+         * between our liveness check and the timestamp write. */
+        aicam_bool_t session_active = AICAM_FALSE;
+        {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            if (ota_is_upload_in_progress() && ctx->session_id == g_ota_active_session_id) {
+                g_ota_last_activity_tick = osKernelGetTickCount();
+                session_active = AICAM_TRUE;
+            }
+            if (!primask) {
+                __enable_irq();
+            }
+        }
         /* Late data after this upload was declared dead (idle timeout or state
          * reset ran while the zombie connection lingered — a Wi-Fi-layer peer
          * loss never delivers TCP close). The recovery already restarted
          * camera/MQTT, so resuming the burn now would recreate the XSPI/network
          * contention the OTA-time stop was for. Discard and close instead. */
-        if (!g_ota_upgrade_in_progress) {
+        if (!session_active) {
             LOG_SVC_WARN("OTA upload already timed out, discarding late data");
             ctx->failed = AICAM_TRUE;
             c->is_closing = 1;
             return;
         }
-        g_ota_last_activity_tick = osKernelGetTickCount();  // update activity timestamp
 
         /* Streaming data IS web activity: keep refreshing the AP sleep /
          * idle timer during multi-minute burns (raw-TCP mode never passes
@@ -1568,12 +1772,16 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
             // erase + write. (OTA info was already blanked at bundle/begin.)
             if (ctx->fsbl_stage_buf) {
                 int begin_rc;
+                g_ota_flash_erasing = AICAM_TRUE;
                 if (ctx->direct_mode) {
                     begin_rc = ota_upgrade_begin_direct(&ctx->upgrade_handle, FIRMWARE_FSBL,
                                                         &ctx->fw_header, ctx->direct_addr);
                 } else {
                     begin_rc = ota_upgrade_begin(&ctx->upgrade_handle, FIRMWARE_FSBL, &ctx->fw_header);
                 }
+                g_ota_flash_erasing = AICAM_FALSE;
+                ota_touch_session_activity(ctx->session_id);
+                web_server_ap_sleep_timer_reset();
                 if (begin_rc != 0) {
                     ctx->failed = AICAM_TRUE;
                     ota_send_response(c, API_ERROR_INTERNAL_ERROR, "FSBL upgrade begin failed");
@@ -1646,9 +1854,10 @@ void ota_upload_stream_processor(struct mg_connection *c, int ev, void *ev_data)
 
 cleanup:
     {
+        uint32_t session_id = ctx ? ctx->session_id : 0;
         aicam_bool_t mqtt_was_stopped = ctx ? ctx->mqtt_was_stopped : AICAM_FALSE;
         aicam_bool_t camera_was_stopped = ctx ? ctx->camera_was_stopped : AICAM_FALSE;
-        aicam_bool_t ai_was_stopped = ctx ? ctx->ai_was_stopped : AICAM_FALSE;
+        aicam_bool_t ai_was_stopped = (ctx && ctx->ai_was_stopped && !ctx->ai_flash_touched) ? AICAM_TRUE : AICAM_FALSE;
         if (ctx && (ctx->failed || ctx->total_received >= ctx->content_length)) {
             if (ctx->fsbl_stage_buf) {
                 buffer_free(ctx->fsbl_stage_buf);
@@ -1657,25 +1866,11 @@ cleanup:
             buffer_free(ctx);
             c->fn_data = NULL;
         }
-        g_ota_upgrade_in_progress = AICAM_FALSE;
-        g_ota_stopped_mqtt = AICAM_FALSE;
-        g_ota_stopped_camera = AICAM_FALSE;
-        g_ota_stopped_ai = AICAM_FALSE;
-        // Restart MQTT service if it was stopped for OTA
-        if (mqtt_was_stopped) {
-            mqtt_service_start();
-            LOG_SVC_INFO("MQTT service restarted after OTA completion");
-        }
-        // Restart camera if it was stopped for OTA
-        if (camera_was_stopped) {
-            device_service_camera_start();
-            LOG_SVC_INFO("Camera restarted after OTA completion");
-        }
-        // Restart AI pipeline if it was stopped for OTA
-        if (ai_was_stopped) {
-            ai_pipeline_start();
-            LOG_SVC_INFO("AI pipeline restarted after OTA completion");
-        }
+        ota_finish_session_and_restore(session_id,
+                                       camera_was_stopped,
+                                       ai_was_stopped,
+                                       mqtt_was_stopped,
+                                       "OTA completion");
     }
 }
 
@@ -1954,37 +2149,62 @@ aicam_bool_t ota_check_timeout(void)
         bundle_session_clear();
     }
 
-    if (!g_ota_upgrade_in_progress) {
+    uint32_t timed_out_session = 0;
+    uint32_t elapsed = 0;
+    aicam_bool_t do_camera = AICAM_FALSE;
+    aicam_bool_t do_ai = AICAM_FALSE;
+    aicam_bool_t do_mqtt = AICAM_FALSE;
+
+    /* Atomically re-check active session_id + idle duration and claim teardown
+     * in one critical section so neither a reviving upload packet nor a newly
+     * started session can be torn down mid-burn. While a blocking flash erase
+     * is running, keep the session and AP sleep timer alive instead of timing out. */
+    aicam_bool_t erasing_active = AICAM_FALSE;
+    {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (ota_is_upload_in_progress() && g_ota_active_session_id != 0) {
+            uint32_t now = osKernelGetTickCount();
+            if (g_ota_flash_erasing) {
+                g_ota_last_activity_tick = now;
+                erasing_active = AICAM_TRUE;
+            } else {
+                int32_t delta = (int32_t)(now - g_ota_last_activity_tick);
+                if (delta > (int32_t)OTA_TIMEOUT_MS) {
+                    timed_out_session = g_ota_active_session_id;
+                    elapsed = (uint32_t)delta;
+                    ota_set_upload_in_progress(AICAM_FALSE);
+                    g_ota_last_activity_tick = 0;
+                    g_ota_active_session_id = 0;
+
+                    do_camera = g_ota_stopped_camera;
+                    do_ai = (g_ota_stopped_ai && !g_ota_ai_flash_touched) ? AICAM_TRUE : AICAM_FALSE;
+                    do_mqtt = g_ota_stopped_mqtt;
+
+                    g_ota_stopped_camera = AICAM_FALSE;
+                    g_ota_stopped_ai = AICAM_FALSE;
+                    g_ota_stopped_mqtt = AICAM_FALSE;
+                    g_ota_ai_flash_touched = AICAM_FALSE;
+                }
+            }
+        }
+        if (!primask) {
+            __enable_irq();
+        }
+    }
+
+    if (erasing_active) {
+        web_server_ap_sleep_timer_reset();
         return AICAM_FALSE;
     }
 
-    uint32_t elapsed = current_tick - g_ota_last_activity_tick;
-    
-    if (elapsed > OTA_TIMEOUT_MS) {
-        LOG_SVC_WARN("OTA upload timeout after %u ms, resetting state", elapsed);
-        g_ota_upgrade_in_progress = AICAM_FALSE;
-        g_ota_last_activity_tick = 0;
-
-        // Restart services that were stopped for OTA
-        if (g_ota_stopped_ai) {
-            ai_pipeline_start();
-            LOG_SVC_INFO("AI pipeline restarted after OTA timeout");
-        }
-        if (g_ota_stopped_camera) {
-            device_service_camera_start();
-            LOG_SVC_INFO("Camera restarted after OTA timeout");
-        }
-        if (g_ota_stopped_mqtt) {
-            mqtt_service_start();
-            LOG_SVC_INFO("MQTT service restarted after OTA timeout");
-        }
-        g_ota_stopped_mqtt = AICAM_FALSE;
-        g_ota_stopped_camera = AICAM_FALSE;
-        g_ota_stopped_ai = AICAM_FALSE;
-
+    if (timed_out_session != 0) {
+        LOG_SVC_WARN("OTA upload timeout (session=%lu) after %lu ms, resetting state",
+                     (unsigned long)timed_out_session, (unsigned long)elapsed);
+        ota_restore_stopped_services(do_camera, do_ai, do_mqtt, "OTA timeout");
         return AICAM_TRUE;
     }
-    
+
     return AICAM_FALSE;
 }
 
@@ -1993,35 +2213,8 @@ aicam_bool_t ota_check_timeout(void)
  */
 void ota_reset_upload_state(void)
 {
-    if (g_ota_upgrade_in_progress) {
+    if (ota_is_upload_in_progress()) {
         LOG_SVC_WARN("Force resetting OTA upload state");
     }
-    g_ota_upgrade_in_progress = AICAM_FALSE;
-    g_ota_last_activity_tick = 0;
-
-    // Restart services that were stopped for OTA
-    if (g_ota_stopped_ai) {
-        ai_pipeline_start();
-        LOG_SVC_INFO("AI pipeline restarted after OTA state reset");
-    }
-    if (g_ota_stopped_camera) {
-        device_service_camera_start();
-        LOG_SVC_INFO("Camera restarted after OTA state reset");
-    }
-    if (g_ota_stopped_mqtt) {
-        mqtt_service_start();
-        LOG_SVC_INFO("MQTT service restarted after OTA state reset");
-    }
-    g_ota_stopped_mqtt = AICAM_FALSE;
-    g_ota_stopped_camera = AICAM_FALSE;
-    g_ota_stopped_ai = AICAM_FALSE;
-}
-
-/**
- * @brief Check if OTA upload is in progress
- * @return AICAM_TRUE if OTA upload is in progress, AICAM_FALSE otherwise
- */
-aicam_bool_t ota_is_upload_in_progress(void)
-{
-    return g_ota_upgrade_in_progress;
+    ota_finish_session_and_restore(0, AICAM_TRUE, AICAM_TRUE, AICAM_TRUE, "OTA state reset");
 }

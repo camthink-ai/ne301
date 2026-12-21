@@ -192,6 +192,10 @@ jobs:
           echo "Packing full OTA bundle..."
           make pkg-bundle STEDGEAI_VARIANT=${{ matrix.stedgeai_variant }}
 
+          echo "Packing USB one-click flash package..."
+          python Script/usb_flash.py --layout-only \
+            --zip "build/ne301_USB_flash_${{ steps.context.outputs.version }}-stedgeai-${{ matrix.stedgeai_variant }}.zip"
+
           echo "::notice::Build completed successfully"
           echo "::endgroup::"
 
@@ -246,6 +250,10 @@ jobs:
           # Keep the SensorExt APP ELF for post-mortem symbolication too
           cp Appli/build/ne301_App.elf build/ne301_App_SensorExt.elf
 
+          echo "Packing USB one-click flash package (SensorExt)..."
+          python Script/usb_flash.py --layout-only --sensor-ext \
+            --zip "build/ne301_USB_flash_SensorExt_${{ steps.context.outputs.version }}-stedgeai-${{ matrix.stedgeai_variant }}.zip"
+
           echo "::notice::SensorExt build completed successfully"
           echo "::endgroup::"
 
@@ -271,6 +279,14 @@ jobs:
           echo "Found $HEX_COUNT hex file(s):"
           ls -lh build/*.hex 2>/dev/null || true
 
+          USB_ZIP_COUNT=$(find build -name "ne301_USB_flash_*.zip" -type f 2>/dev/null | wc -l)
+          if [ "$USB_ZIP_COUNT" -lt 2 ]; then
+            echo "::error::Expected the standard and the SensorExt USB flash packages, found $USB_ZIP_COUNT"
+            exit 1
+          fi
+          echo "Found USB one-click flash packages:"
+          ls -lh build/ne301_USB_flash_*.zip
+
           SE_PKG_COUNT=$(find build -name "*_SensorExt_pkg.bin" -type f 2>/dev/null | wc -l)
           SE_BUNDLE_COUNT=$(find build -name "*_SensorExt_bundle.bin" -type f 2>/dev/null | wc -l)
           SE_HEX_COUNT=$(find build -name "*_SensorExt_*.hex" -type f 2>/dev/null | wc -l)
@@ -293,6 +309,7 @@ jobs:
             ./build/*.bin
             ./build/*.hex
             ./build/*.elf
+            ./build/*.zip
           retention-days: 30
           compression-level: 6
 
@@ -339,6 +356,14 @@ jobs:
             exit 1
           fi
 
+          USB_ZIP_COUNT=$(find ./build -name "ne301_USB_flash_*.zip" -type f 2>/dev/null | wc -l)
+          if [ "$USB_ZIP_COUNT" -lt 2 ]; then
+            echo "::error::Expected the standard and the SensorExt USB flash packages, found $USB_ZIP_COUNT"
+            exit 1
+          fi
+          echo "USB one-click flash packages:"
+          ls -lh ./build/ne301_USB_flash_*.zip
+
           echo "Total: $TOTAL binary file(s)"
           ls -lh ./build/*.bin
           echo "::endgroup::"
@@ -366,11 +391,13 @@ jobs:
             - **`*_bundle.bin`** — Full OTA bundle (FSBL+APP+WEB+Model+WiFi in one file); upload via Web UI → System Settings → Firmware Upgrade → Import Firmware → Advanced Options → Full Bundle One-Click Upgrade
             - **`*_WakeCore.bin`** — WakeCore (STM32U0)
             - **`*.hex`** (non-SensorExt) — Combined HEX for STM32CubeProgrammer one-click flash
+            - **`ne301_USB_flash_*.zip`** — USB one-click flash, no ST-LINK: BOOT0 on, run `flash.bat` / `flash.sh`, set BOOT0 back and power-cycle. STM32CubeProgrammer 2.19 only (other versions untested). NVS (serial number, MAC) is not touched.
 
             **Sensor extension board variant (SPI6 for sensor board, no Halow):**
             - **`*_SensorExt_pkg.bin`** — APP OTA package for sensor extension board (TFT/codec/sensors/I2C)
             - **`*_SensorExt_bundle.bin`** — Full OTA bundle with SensorExt APP (same FSBL/WEB/Model/WiFi); upload via Web UI → System Settings → Firmware Upgrade → Import Firmware → Advanced Options → Full Bundle One-Click Upgrade
             - **`*_SensorExt_*.hex`** — Combined HEX with SensorExt APP (same FSBL/Web/Model/WakeCore)
+            - **`ne301_USB_flash_SensorExt_*.zip`** — USB one-click flash package with the SensorExt APP (same FSBL/web/model/WiFi), for sensor extension boards
 
             **Debug symbols:**
             - **`ne301_App_Halow.elf` / `ne301_App_SensorExt.elf`** — APP ELF with debug symbols; use with `arm-none-eabi-addr2line -e <elf> -f -C 0x<addr>` to symbolicate crash addresses
@@ -385,6 +412,7 @@ jobs:
             ./build/*_bundle.bin
             ./build/*_WakeCore.bin
             ./build/*.hex
+            ./build/ne301_USB_flash_*.zip
             ./build/ne301_App_Halow.elf
             ./build/ne301_App_SensorExt.elf
           draft: false

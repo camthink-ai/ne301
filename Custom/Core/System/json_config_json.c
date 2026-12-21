@@ -278,10 +278,15 @@ static void parse_device_service(cJSON *json, device_service_config_t *cfg)
         json_get_bool(img_cfg, "vertical_flip", &cfg->image_config.vertical_flip);
         json_get_uint32(img_cfg, "aec", &cfg->image_config.aec);
         json_get_uint32(img_cfg, "isp_mode", &cfg->image_config.isp_mode);
-        json_get_bool(img_cfg, "grayscale", &cfg->image_config.grayscale);
+        /* "grayscale" field removed with the IR-board adaptation; imports
+         * carrying it are ignored. */
         json_get_uint32(img_cfg, "fast_capture_skip_frames", &cfg->image_config.fast_capture_skip_frames);
+        json_get_uint32(img_cfg, "exposure_cap_us", &cfg->image_config.exposure_cap_us);
         json_get_uint32(img_cfg, "fast_capture_resolution", &cfg->image_config.fast_capture_resolution);
         json_get_uint32(img_cfg, "fast_capture_jpeg_quality", &cfg->image_config.fast_capture_jpeg_quality);
+        json_get_uint32(img_cfg, "runtime_capture_skip_frames", &cfg->image_config.runtime_capture_skip_frames);
+        json_get_uint32(img_cfg, "runtime_capture_jpeg_quality", &cfg->image_config.runtime_capture_jpeg_quality);
+        json_get_bool(img_cfg, "ai_capture_enable", &cfg->image_config.ai_capture_enable);
         json_get_bool(img_cfg, "capture_disable_comm", &cfg->image_config.capture_disable_comm);
         json_get_bool(img_cfg, "capture_storage_ai", &cfg->image_config.capture_storage_ai);
     }
@@ -308,6 +313,65 @@ static void parse_device_service(cJSON *json, device_service_config_t *cfg)
     cJSON *isp_cfg = cJSON_GetObjectItem(json, "isp_config");
     if (cJSON_IsObject(isp_cfg))
         parse_isp_config(isp_cfg, &cfg->isp_config);
+
+    /* Day/night (IR board). Present on both board variants in NVS; runtime is
+     * gated by board_is_ir(). Absent key keeps the device's current values. */
+    cJSON *dn_cfg = cJSON_GetObjectItem(json, "day_night_config");
+    if (cJSON_IsObject(dn_cfg)) {
+        day_night_config_t *dn = &cfg->day_night_config;
+        uint32_t tmp;
+
+        tmp = (uint32_t)dn->auto_source;
+        json_get_uint32(dn_cfg, "auto_source", &tmp);
+#if !DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        if (tmp == DAY_NIGHT_SOURCE_ISP_STATS_LEGACY)
+            tmp = (uint32_t)DAY_NIGHT_SOURCE_LIGHT_SENSOR;
+#endif
+        if (tmp <= (uint32_t)DAY_NIGHT_SOURCE_MAX)
+            dn->auto_source = (day_night_source_t)tmp;
+
+        tmp = dn->day_scene;
+        json_get_uint32(dn_cfg, "day_scene", &tmp);
+        if (tmp == (uint32_t)IMAGE_ISP_MODE_OUTDOOR || tmp == (uint32_t)IMAGE_ISP_MODE_INDOOR)
+            dn->day_scene = (uint8_t)tmp;
+
+        json_get_uint32(dn_cfg, "time_start_hour", &dn->time_start_hour);
+        json_get_uint32(dn_cfg, "time_start_minute", &dn->time_start_minute);
+        json_get_uint32(dn_cfg, "time_end_hour", &dn->time_end_hour);
+        json_get_uint32(dn_cfg, "time_end_minute", &dn->time_end_minute);
+
+        tmp = dn->light_sensor_night_threshold;
+        json_get_uint32(dn_cfg, "light_sensor_night_threshold", &tmp);
+        if (tmp <= 100u) dn->light_sensor_night_threshold = (uint8_t)tmp;
+        tmp = dn->light_sensor_day_threshold;
+        json_get_uint32(dn_cfg, "light_sensor_day_threshold", &tmp);
+        if (tmp <= 100u) dn->light_sensor_day_threshold = (uint8_t)tmp;
+
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        json_get_uint32(dn_cfg, "isp_night_enter_lux", &dn->isp_night_enter_lux);
+        json_get_uint32(dn_cfg, "isp_day_enter_lux", &dn->isp_day_enter_lux);
+        json_get_uint32(dn_cfg, "isp_night_enter_exposure_us", &dn->isp_night_enter_exposure_us);
+        json_get_uint32(dn_cfg, "isp_night_enter_gain_mdb", &dn->isp_night_enter_gain_mdb);
+        tmp = dn->isp_night_enter_avgl;
+        json_get_uint32(dn_cfg, "isp_night_enter_avgl", &tmp);
+        if (tmp <= 255u) dn->isp_night_enter_avgl = (uint8_t)tmp;
+        json_get_uint32(dn_cfg, "isp_day_enter_exposure_us", &dn->isp_day_enter_exposure_us);
+        json_get_uint32(dn_cfg, "isp_day_enter_gain_mdb", &dn->isp_day_enter_gain_mdb);
+        tmp = dn->isp_day_enter_avgl;
+        json_get_uint32(dn_cfg, "isp_day_enter_avgl", &tmp);
+        if (tmp <= 255u) dn->isp_day_enter_avgl = (uint8_t)tmp;
+        tmp = dn->isp_ema_alpha_num;
+        json_get_uint32(dn_cfg, "isp_ema_alpha_num", &tmp);
+        if (tmp <= 255u) dn->isp_ema_alpha_num = (uint8_t)tmp;
+        tmp = dn->isp_ema_alpha_den;
+        json_get_uint32(dn_cfg, "isp_ema_alpha_den", &tmp);
+        if (tmp <= 255u) dn->isp_ema_alpha_den = (uint8_t)tmp;
+#endif
+
+        tmp = dn->ir_brightness;
+        json_get_uint32(dn_cfg, "ir_brightness", &tmp);
+        if (tmp <= 100u) dn->ir_brightness = (uint8_t)tmp;
+    }
 }
 
 static void parse_network_service(cJSON *json, network_service_config_t *cfg)
@@ -324,6 +388,11 @@ static void parse_network_service(cJSON *json, network_service_config_t *cfg)
     }
     json_get_string(json, "ssid", cfg->ssid, sizeof(cfg->ssid));
     json_get_string(json, "password", cfg->password, sizeof(cfg->password));
+    /* Hotspot address: plain round-trip; nm_wifi_ap_addr_plan validates when
+     * the values are applied (an invalid import falls back to the factory
+     * plan instead of failing the whole import). */
+    json_get_string(json, "wifi_ap_ip", cfg->wifi_ap_ip, sizeof(cfg->wifi_ap_ip));
+    json_get_string(json, "wifi_ap_netmask", cfg->wifi_ap_netmask, sizeof(cfg->wifi_ap_netmask));
     /* Region: store the canonical lowercase table entry. The boot apply matches
      * case-insensitively but the pending/active badge compares raw strings, so a
      * file carrying "CN" would apply fine yet read as forever-pending. A value
@@ -455,6 +524,27 @@ static void parse_network_service(cJSON *json, network_service_config_t *cfg)
         // Validation settings
         json_get_bool(poe, "validate_gateway", &cfg->poe.validate_gateway);
         json_get_bool(poe, "detect_ip_conflict", &cfg->poe.detect_ip_conflict);
+    }
+
+    /* NTP time-sync */
+    {
+        cJSON *ntp = cJSON_GetObjectItem(json, "ntp");
+        if (cJSON_IsObject(ntp)) {
+            json_get_bool(ntp, "enable", &cfg->ntp.enable);
+            cJSON *srv_arr = cJSON_GetObjectItem(ntp, "servers");
+            if (cJSON_IsArray(srv_arr)) {
+                int cnt = cJSON_GetArraySize(srv_arr);
+                if (cnt > NTP_SERVER_MAX_COUNT) cnt = NTP_SERVER_MAX_COUNT;
+                for (int i = 0; i < cnt; i++) {
+                    cJSON *it = cJSON_GetArrayItem(srv_arr, i);
+                    if (cJSON_IsString(it) && it->valuestring != NULL && it->valuestring[0] != '\0') {
+                        strncpy(cfg->ntp.servers[i], it->valuestring, sizeof(cfg->ntp.servers[i]) - 1);
+                        cfg->ntp.servers[i][sizeof(cfg->ntp.servers[i]) - 1] = '\0';
+                    }
+                }
+                cfg->ntp.server_count = (uint8_t)cnt;
+            }
+        }
     }
 
     /* Wi-Fi HaLow */
@@ -696,6 +786,13 @@ static void parse_work_mode(cJSON *json, work_mode_config_t *cfg)
         json_get_bool(pir, "enable", &cfg->pir_trigger.enable);
         json_get_uint32(pir, "pin_number", &cfg->pir_trigger.pin_number);
         json_get_uint32(pir, "trigger_type", (uint32_t *)&cfg->pir_trigger.trigger_type);
+        {
+            uint32_t dev_type = (uint32_t)cfg->pir_trigger.device_type;
+            json_get_uint32(pir, "device_type", &dev_type);
+            cfg->pir_trigger.device_type =
+                (dev_type <= (uint32_t)AICAM_PIR_DEVICE_IO) ? (aicam_pir_device_type_t)dev_type
+                                                            : AICAM_PIR_DEVICE_PIR;
+        }
         // PIR sensor configuration parameters
         json_get_uint8(pir, "sensitivity_level", &cfg->pir_trigger.sensitivity_level);
         json_get_uint8(pir, "ignore_time_s", &cfg->pir_trigger.ignore_time_s);
@@ -749,7 +846,9 @@ static void parse_work_mode(cJSON *json, work_mode_config_t *cfg)
         /* Daily-interval lattice (seconds since midnight). Out-of-domain
          * values are ignored so a hand-edited file cannot poison the grid;
          * anchor_time 0 is the "not yet stamped" sentinel and round-trips
-         * as-is (apply re-stamps it with the current time-of-day). */
+         * as-is (apply re-stamps it with the current time-of-day). Midnight
+         * is encoded as 86400 (distinct from unset), so the anchor bound
+         * is inclusive; start/end stay in [0, 86400). */
         uint32_t interval_mode = cfg->timer_trigger.interval_mode;
         json_get_uint32(timer, "interval_mode", &interval_mode);
         if (interval_mode <= AICAM_TIMER_INTERVAL_MODE_SCHEDULED)
@@ -765,7 +864,7 @@ static void parse_work_mode(cJSON *json, work_mode_config_t *cfg)
         if (tod < 86400u) cfg->timer_trigger.end_time = tod;
         tod = cfg->timer_trigger.anchor_time;
         json_get_uint32(timer, "anchor_time", &tod);
-        if (tod < 86400u) cfg->timer_trigger.anchor_time = tod;
+        if (tod <= 86400u) cfg->timer_trigger.anchor_time = tod;
     }
 
     cJSON *io_triggers = cJSON_GetObjectItem(json, "io_trigger");
@@ -854,10 +953,28 @@ static void parse_capture_upload_config(cJSON *json, capture_upload_config_t *cf
     json_get_uint32(json, "max_pending_records", &cfg->max_pending_records);
     json_get_uint32(json, "flash_max_records", &cfg->flash_max_records);
     json_get_uint32(json, "upload_comm_type", &cfg->upload_comm_type);
+    json_get_bool(json, "ai_filter_enable", &cfg->ai_filter_enable);
+    json_get_uint8(json, "ai_filter_threshold", &cfg->ai_filter_threshold);
+    json_get_string(json, "ai_filter_labels",
+                    cfg->ai_filter_labels, sizeof(cfg->ai_filter_labels));
 
     /* Same normalization the web-API setter applies, so a hand-edited file
      * lands on sane values instead of poisoning the upload pipeline. */
     json_config_capture_upload_normalize(cfg);
+}
+
+static void parse_video_stream_config(cJSON *json, video_stream_param_t *cfg)
+{
+    uint32_t temp;
+
+    json_get_uint32(json, "version", &cfg->version);
+
+    temp = cfg->resolution;
+    json_get_uint32(json, "resolution", &temp);
+    cfg->resolution = (uint8_t)temp;
+
+    json_get_uint32(json, "bitrate_kbps", &cfg->bitrate_kbps);
+    json_get_uint8(json, "gop_sec", &cfg->gop_sec);
 }
 
 /* ==================== JSON Serialization Helpers (static) ==================== */
@@ -1054,10 +1171,13 @@ static cJSON *serialize_device_service(const device_service_config_t *cfg)
     cJSON_AddBoolToObject(img_cfg, "vertical_flip", cfg->image_config.vertical_flip);
     cJSON_AddNumberToObject(img_cfg, "aec", cfg->image_config.aec);
     cJSON_AddNumberToObject(img_cfg, "isp_mode", cfg->image_config.isp_mode);
-    cJSON_AddBoolToObject(img_cfg, "grayscale", cfg->image_config.grayscale);
     cJSON_AddNumberToObject(img_cfg, "fast_capture_skip_frames", cfg->image_config.fast_capture_skip_frames);
+    cJSON_AddNumberToObject(img_cfg, "exposure_cap_us", cfg->image_config.exposure_cap_us);
     cJSON_AddNumberToObject(img_cfg, "fast_capture_resolution", cfg->image_config.fast_capture_resolution);
     cJSON_AddNumberToObject(img_cfg, "fast_capture_jpeg_quality", cfg->image_config.fast_capture_jpeg_quality);
+    cJSON_AddNumberToObject(img_cfg, "runtime_capture_skip_frames", cfg->image_config.runtime_capture_skip_frames);
+    cJSON_AddNumberToObject(img_cfg, "runtime_capture_jpeg_quality", cfg->image_config.runtime_capture_jpeg_quality);
+    cJSON_AddBoolToObject(img_cfg, "ai_capture_enable", cfg->image_config.ai_capture_enable);
     cJSON_AddBoolToObject(img_cfg, "capture_disable_comm", cfg->image_config.capture_disable_comm);
     cJSON_AddBoolToObject(img_cfg, "capture_storage_ai", cfg->image_config.capture_storage_ai);
     cJSON_AddItemToObject(json, "image_config", img_cfg);
@@ -1077,6 +1197,33 @@ static cJSON *serialize_device_service(const device_service_config_t *cfg)
 
     cJSON_AddItemToObject(json, "isp_config", serialize_isp_config(&cfg->isp_config));
 
+    {
+        const day_night_config_t *dn = &cfg->day_night_config;
+        cJSON *dn_cfg = cJSON_CreateObject();
+        cJSON_AddNumberToObject(dn_cfg, "auto_source", (double)dn->auto_source);
+        cJSON_AddNumberToObject(dn_cfg, "day_scene", dn->day_scene);
+        cJSON_AddNumberToObject(dn_cfg, "time_start_hour", dn->time_start_hour);
+        cJSON_AddNumberToObject(dn_cfg, "time_start_minute", dn->time_start_minute);
+        cJSON_AddNumberToObject(dn_cfg, "time_end_hour", dn->time_end_hour);
+        cJSON_AddNumberToObject(dn_cfg, "time_end_minute", dn->time_end_minute);
+        cJSON_AddNumberToObject(dn_cfg, "light_sensor_night_threshold", dn->light_sensor_night_threshold);
+        cJSON_AddNumberToObject(dn_cfg, "light_sensor_day_threshold", dn->light_sensor_day_threshold);
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_lux", dn->isp_night_enter_lux);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_lux", dn->isp_day_enter_lux);
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_exposure_us", dn->isp_night_enter_exposure_us);
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_gain_mdb", dn->isp_night_enter_gain_mdb);
+        cJSON_AddNumberToObject(dn_cfg, "isp_night_enter_avgl", dn->isp_night_enter_avgl);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_exposure_us", dn->isp_day_enter_exposure_us);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_gain_mdb", dn->isp_day_enter_gain_mdb);
+        cJSON_AddNumberToObject(dn_cfg, "isp_day_enter_avgl", dn->isp_day_enter_avgl);
+        cJSON_AddNumberToObject(dn_cfg, "isp_ema_alpha_num", dn->isp_ema_alpha_num);
+        cJSON_AddNumberToObject(dn_cfg, "isp_ema_alpha_den", dn->isp_ema_alpha_den);
+#endif
+        cJSON_AddNumberToObject(dn_cfg, "ir_brightness", dn->ir_brightness);
+        cJSON_AddItemToObject(json, "day_night_config", dn_cfg);
+    }
+
     return json;
 }
 
@@ -1086,6 +1233,8 @@ static cJSON *serialize_network_service(const network_service_config_t *cfg)
     cJSON_AddNumberToObject(json, "ap_sleep_time", cfg->ap_sleep_time);
     cJSON_AddStringToObject(json, "ssid", cfg->ssid);
     cJSON_AddStringToObject(json, "password", cfg->password);
+    cJSON_AddStringToObject(json, "wifi_ap_ip", cfg->wifi_ap_ip);
+    cJSON_AddStringToObject(json, "wifi_ap_netmask", cfg->wifi_ap_netmask);
     cJSON_AddStringToObject(json, "wifi_country_code", cfg->wifi_country_code);
     cJSON_AddNumberToObject(json, "known_network_count", cfg->known_network_count);
 
@@ -1210,6 +1359,18 @@ static cJSON *serialize_network_service(const network_service_config_t *cfg)
         cJSON_AddNumberToObject(halow, "ps_mode", cfg->halow_ps_mode);
 
         cJSON_AddItemToObject(json, "halow", halow);
+    }
+
+    /* NTP time-sync */
+    {
+        cJSON *ntp = cJSON_CreateObject();
+        cJSON_AddBoolToObject(ntp, "enable", cfg->ntp.enable);
+        cJSON *srv_arr = cJSON_CreateArray();
+        for (int i = 0; i < cfg->ntp.server_count && i < NTP_SERVER_MAX_COUNT; i++) {
+            cJSON_AddItemToArray(srv_arr, cJSON_CreateString(cfg->ntp.servers[i]));
+        }
+        cJSON_AddItemToObject(ntp, "servers", srv_arr);
+        cJSON_AddItemToObject(json, "ntp", ntp);
     }
 
     return json;
@@ -1359,6 +1520,7 @@ static cJSON *serialize_work_mode(const work_mode_config_t *cfg)
     cJSON_AddBoolToObject(pir, "enable", cfg->pir_trigger.enable);
     cJSON_AddNumberToObject(pir, "pin_number", cfg->pir_trigger.pin_number);
     cJSON_AddNumberToObject(pir, "trigger_type", cfg->pir_trigger.trigger_type);
+    cJSON_AddNumberToObject(pir, "device_type", cfg->pir_trigger.device_type);
     // PIR sensor configuration parameters
     cJSON_AddNumberToObject(pir, "sensitivity_level", cfg->pir_trigger.sensitivity_level);
     cJSON_AddNumberToObject(pir, "ignore_time_s", cfg->pir_trigger.ignore_time_s);
@@ -1450,6 +1612,19 @@ static cJSON *serialize_capture_upload_config(const capture_upload_config_t *cfg
     cJSON_AddNumberToObject(json, "max_pending_records", cfg->max_pending_records);
     cJSON_AddNumberToObject(json, "flash_max_records", cfg->flash_max_records);
     cJSON_AddNumberToObject(json, "upload_comm_type", cfg->upload_comm_type);
+    cJSON_AddBoolToObject(json, "ai_filter_enable", cfg->ai_filter_enable);
+    cJSON_AddNumberToObject(json, "ai_filter_threshold", cfg->ai_filter_threshold);
+    cJSON_AddStringToObject(json, "ai_filter_labels", cfg->ai_filter_labels);
+    return json;
+}
+
+static cJSON *serialize_video_stream_config(const video_stream_param_t *cfg)
+{
+    cJSON *json = cJSON_CreateObject();
+    cJSON_AddNumberToObject(json, "version", cfg->version);
+    cJSON_AddNumberToObject(json, "resolution", cfg->resolution);
+    cJSON_AddNumberToObject(json, "bitrate_kbps", cfg->bitrate_kbps);
+    cJSON_AddNumberToObject(json, "gop_sec", cfg->gop_sec);
     return json;
 }
 
@@ -1509,6 +1684,18 @@ aicam_result_t json_config_parse_json_object(const char *json_str, aicam_global_
     if (cJSON_IsObject(dev_svc))
         parse_device_service(dev_svc, &config->device_service);
 
+    cJSON *usb_cfg = cJSON_GetObjectItem(root, "usb_config");
+    if (cJSON_IsObject(usb_cfg)) {
+        json_get_bool(usb_cfg, "device_enable", &config->usb_config.device_enable);
+        json_get_bool(usb_cfg, "follow_ap", &config->usb_config.follow_ap);
+        cJSON *s = cJSON_GetObjectItem(usb_cfg, "ip");
+        if (cJSON_IsString(s) && s->valuestring[0] != '\0')
+            strncpy(config->usb_config.ip, s->valuestring, sizeof(config->usb_config.ip) - 1);
+        s = cJSON_GetObjectItem(usb_cfg, "netmask");
+        if (cJSON_IsString(s) && s->valuestring[0] != '\0')
+            strncpy(config->usb_config.netmask, s->valuestring, sizeof(config->usb_config.netmask) - 1);
+    }
+
     cJSON *net_svc = cJSON_GetObjectItem(root, "network_service");
     if (cJSON_IsObject(net_svc))
         parse_network_service(net_svc, &config->network_service);
@@ -1528,6 +1715,10 @@ aicam_result_t json_config_parse_json_object(const char *json_str, aicam_global_
     cJSON *capup = cJSON_GetObjectItem(root, "capture_upload_config");
     if (cJSON_IsObject(capup))
         parse_capture_upload_config(capup, &config->capture_upload);
+
+    cJSON *vstream = cJSON_GetObjectItem(root, "video_stream_config");
+    if (cJSON_IsObject(vstream))
+        parse_video_stream_config(vstream, &config->video_stream);
 
     cJSON *auth_mgr = cJSON_GetObjectItem(root, "auth_mgr");
     if (cJSON_IsObject(auth_mgr))
@@ -1566,11 +1757,19 @@ aicam_result_t json_config_serialize_json_object(const aicam_global_config_t *co
     cJSON_AddItemToObject(root, "power_mode_config", serialize_power_mode(&config->power_mode_config));
     cJSON_AddItemToObject(root, "device_info", serialize_device_info(&config->device_info));
     cJSON_AddItemToObject(root, "device_service", serialize_device_service(&config->device_service));
+
+    cJSON *usb_cfg = cJSON_CreateObject();
+    cJSON_AddBoolToObject(usb_cfg, "device_enable", config->usb_config.device_enable);
+    cJSON_AddBoolToObject(usb_cfg, "follow_ap", config->usb_config.follow_ap);
+    cJSON_AddStringToObject(usb_cfg, "ip", config->usb_config.ip);
+    cJSON_AddStringToObject(usb_cfg, "netmask", config->usb_config.netmask);
+    cJSON_AddItemToObject(root, "usb_config", usb_cfg);
     cJSON_AddItemToObject(root, "network_service", serialize_network_service(&config->network_service));
     cJSON_AddItemToObject(root, "mqtt_service", serialize_mqtt_service(&config->mqtt_service));
     cJSON_AddItemToObject(root, "work_mode_config", serialize_work_mode(&config->work_mode_config));
     cJSON_AddItemToObject(root, "webhook_config", serialize_webhook_config(&config->webhook_config));
     cJSON_AddItemToObject(root, "capture_upload_config", serialize_capture_upload_config(&config->capture_upload));
+    cJSON_AddItemToObject(root, "video_stream_config", serialize_video_stream_config(&config->video_stream));
     cJSON_AddItemToObject(root, "auth_mgr", serialize_auth_mgr(&config->auth_mgr));
 
     // Print to string buffer

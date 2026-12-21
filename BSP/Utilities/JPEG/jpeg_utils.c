@@ -231,6 +231,14 @@ static int32_t CB_GREEN_LUT[256];         /* Cb to Green color conversion Look U
 #endif /* USE_JPEG_DECODER == 1 */
 
 #if (USE_JPEG_ENCODER == 1)
+/* The MCU buffer stores one byte per component. The "+ 128" bias plus the
+ * rounded LUTs can reach 256 (pure red: round(0.5 * 255) = 128 -> Cr = 256;
+ * pure blue: Cb = 256). Assigning that to the uint8 buffer wraps to 0 and
+ * flips the hue: a saturated red patch becomes green speckle, because the
+ * sub-LSB noise of the source keeps toggling between 255 and 256 -> 0.
+ * Saturate every component before the store instead of wrapping. */
+#define JPEG_MCU_SAT(v)  ((uint8_t)(((v) < 0) ? 0 : (((v) > 255) ? 255 : (v))))
+
 static int32_t RED_Y_LUT[256];            /* Red to Y color conversion Look Up Table  */
 static int32_t RED_CB_LUT[256];           /* Red to Cb color conversion Look Up Table  */
 static int32_t BLUE_CB_RED_CR_LUT[256];   /* Red to Cr and Blue to Cb color conversion Look Up Table  */
@@ -484,9 +492,9 @@ static uint32_t JPEG_ARGB_MCU_YCbCr420_ConvertBlocks (uint8_t *pInBuffer,
         cbcomp = (int32_t)(*(RED_CB_LUT + red)) + (int32_t)(*(GREEN_CB_LUT + green)) + (int32_t)(*(BLUE_CB_RED_CR_LUT + blue)) + 128;
         crcomp = (int32_t)(*(BLUE_CB_RED_CR_LUT + red)) + (int32_t)(*(GREEN_CR_LUT + green)) + (int32_t)(*(BLUE_CR_LUT + blue)) + 128;
         
-        (*(pOutAddr + JPEG_ConvertorParams.Y_MCU_LUT[offset]))  = (ycomp);
-        (*(pOutAddr + JPEG_ConvertorParams.Cb_MCU_LUT[offset])) = (cbcomp);
-        (*(pOutAddr + JPEG_ConvertorParams.Cr_MCU_LUT[offset])) = (crcomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Y_MCU_LUT[offset]))  = JPEG_MCU_SAT(ycomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Cb_MCU_LUT[offset])) = JPEG_MCU_SAT(cbcomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Cr_MCU_LUT[offset])) = JPEG_MCU_SAT(crcomp);
         
         /* Second Pixel */
 #if (JPEG_RGB_FORMAT == JPEG_RGB565)
@@ -628,9 +636,9 @@ static uint32_t JPEG_ARGB_MCU_YCbCr422_ConvertBlocks (uint8_t *pInBuffer,
         cbcomp = (int32_t)(*(RED_CB_LUT + red)) + (int32_t)(*(GREEN_CB_LUT + green)) + (int32_t)(*(BLUE_CB_RED_CR_LUT + blue)) + 128;
         crcomp = (int32_t)(*(BLUE_CB_RED_CR_LUT + red)) + (int32_t)(*(GREEN_CR_LUT + green)) + (int32_t)(*(BLUE_CR_LUT + blue)) + 128;
         
-        (*(pOutAddr + JPEG_ConvertorParams.Y_MCU_LUT[offset]))  = ycomp;
-        (*(pOutAddr + JPEG_ConvertorParams.Cb_MCU_LUT[offset])) = cbcomp;
-        (*(pOutAddr + JPEG_ConvertorParams.Cr_MCU_LUT[offset])) = crcomp;
+        (*(pOutAddr + JPEG_ConvertorParams.Y_MCU_LUT[offset]))  = JPEG_MCU_SAT(ycomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Cb_MCU_LUT[offset])) = JPEG_MCU_SAT(cbcomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Cr_MCU_LUT[offset])) = JPEG_MCU_SAT(crcomp);
         
         /* Second Pixel */
 #if (JPEG_RGB_FORMAT == JPEG_RGB565)
@@ -738,9 +746,9 @@ static uint32_t JPEG_ARGB_MCU_YCbCr444_ConvertBlocks (uint8_t *pInBuffer,
         cbcomp = (int32_t)(*(RED_CB_LUT + red)) + (int32_t)(*(GREEN_CB_LUT + green)) + (int32_t)(*(BLUE_CB_RED_CR_LUT + blue)) + 128;
         crcomp = (int32_t)(*(BLUE_CB_RED_CR_LUT + red)) + (int32_t)(*(GREEN_CR_LUT + green)) + (int32_t)(*(BLUE_CR_LUT + blue)) + 128;
         
-        (*(pOutAddr + JPEG_ConvertorParams.Y_MCU_LUT[offset]))  = (ycomp);
-        (*(pOutAddr + JPEG_ConvertorParams.Cb_MCU_LUT[offset])) = (cbcomp);
-        (*(pOutAddr + JPEG_ConvertorParams.Cr_MCU_LUT[offset])) = (crcomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Y_MCU_LUT[offset]))  = JPEG_MCU_SAT(ycomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Cb_MCU_LUT[offset])) = JPEG_MCU_SAT(cbcomp);
+        (*(pOutAddr + JPEG_ConvertorParams.Cr_MCU_LUT[offset])) = JPEG_MCU_SAT(crcomp);
         
         pInAddr += JPEG_BYTES_PER_PIXEL;
         offset++;

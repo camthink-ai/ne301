@@ -71,10 +71,11 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(CONFIG_KEY_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : PIR_TRIGGER_Pin */
+  /*Configure GPIO pin : PIR_TRIGGER_Pin — weak pull-down while awake;
+   * sleep path (pwr_manager) reselects pull from wakeup edge config. */
   GPIO_InitStruct.Pin = PIR_TRIGGER_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(PIR_TRIGGER_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : NET_WKUP_Pin WIFI_SPI_IRQ_Pin */

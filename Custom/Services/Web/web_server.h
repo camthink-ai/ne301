@@ -260,6 +260,7 @@ typedef struct {
     uint32_t ap_sleep_timeout;        ///< AP sleep timeout in seconds
     uint64_t last_request_time;       ///< Last request timestamp
     aicam_bool_t ap_sleep_enabled;    ///< Whether AP sleep is enabled
+    volatile uint8_t ap_wake_retries; ///< Remaining explicit AP wake attempts (0 = idle)
     void* ap_sleep_timer_thread;      ///< AP sleep timer thread
 } web_server_t;
  
@@ -450,6 +451,16 @@ aicam_result_t web_server_ap_sleep_timer_init(uint32_t sleep_timeout);
 aicam_result_t web_server_ap_sleep_timer_reset(void);
 
 /**
+ * @brief Request the AP timer thread to wake/start the AP hotspot asynchronously
+ * @details Offloads communication_start_interface(NETIF_NAME_WIFI_AP) onto the
+ *          web_server_ap_sleep_timer thread so the 10 ms button-scan loop is
+ *          not blocked, AP start/stop stays serialized on one thread, and
+ *          ordinary HTTP traffic from USB/PoE/STA never wakes a slept AP.
+ * @return Operation result
+ */
+aicam_result_t web_server_ap_wake_request(void);
+
+/**
  * @brief Check if AP should be put to sleep
  * @return Operation result
  */
@@ -505,7 +516,20 @@ aicam_result_t web_server_ap_sleep_timer_update(uint32_t sleep_timeout);
   */
  #define ASSET_BIN_MAGIC 0x12345678
  
- #ifdef __cplusplus
+ /* UVC web-preview runtime tuning + stats (test feature) */
+typedef struct {
+    uint32_t interval_ms;   /* current throttle (0 = send every new frame) */
+    uint32_t sent_frames;   /* total frames pushed to stream clients */
+    uint32_t sent_bytes;    /* total JPEG bytes sent */
+    uint32_t sent_fps;      /* frames sent in the last 1s window */
+    uint32_t bp_skips;      /* frames skipped by send back-pressure */
+    uint32_t clients;       /* active stream connections */
+} uvc_preview_stats_t;
+
+void web_server_uvc_preview_set_fps(uint32_t fps);
+void web_server_uvc_preview_get_stats(uvc_preview_stats_t *out);
+
+#ifdef __cplusplus
  }
  #endif
  

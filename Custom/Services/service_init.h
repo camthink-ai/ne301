@@ -156,6 +156,9 @@ aicam_result_t service_get_registered_modules(const char **names, uint32_t max_c
 #define SERVICE_READY_RTSP             (1UL << 12)  // RTSP service ready
 #define SERVICE_READY_WEBHOOK          (1UL << 13)  // Webhook service ready
 #define SERVICE_READY_NETIF_ALL_FAILED (1UL << 14)  // All attempted netifs failed (wake-capture fast-fail signal)
+#define SERVICE_EVENT_MQTT_STOP        (1UL << 15)  // Wake MQTT connect task immediately on stop
+#define SERVICE_EVENT_UPLOAD_STOP      (1UL << 16)  // Wake upload coordinator wait immediately on stop
+#define SERVICE_EVENT_WEBHOOK_STOP     (1UL << 17)  // Wake webhook network wait immediately on stop
 
 
 // Combined flags
@@ -224,6 +227,24 @@ aicam_result_t service_set_mqtt_net_connected(aicam_bool_t connected);
  *        Flag is per-boot (event flags object is recreated each boot).
  */
 aicam_result_t service_set_netif_all_failed(aicam_bool_t failed);
+
+/**
+ * @brief Set or clear one or more event flags in the service event group.
+ * @param flags Bit mask of flags to set or clear
+ * @param set TRUE to set, FALSE to clear
+ * @return AICAM_OK on success
+ */
+aicam_result_t service_set_event_flags(uint32_t flags, aicam_bool_t set);
+
+/**
+ * @brief Quietly wait for event flag(s) in the service event group without
+ *        emitting DEBUG/WARN timeout logs (e.g. interruptible sleeps / stop waits).
+ * @param flags Bit mask of flags to wait for
+ * @param wait_all TRUE to wait for all flags, FALSE to wait for any flag
+ * @param timeout_ms Timeout in milliseconds (osWaitForever for infinite wait)
+ * @return AICAM_TRUE if the requested flag(s) became set, AICAM_FALSE on timeout/error
+ */
+aicam_bool_t service_wait_event_quiet(uint32_t flags, aicam_bool_t wait_all, uint32_t timeout_ms);
 
 /**
  * @brief Register debug commands for service layer

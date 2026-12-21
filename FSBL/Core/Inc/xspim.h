@@ -47,7 +47,8 @@ extern "C" {
 #define MX66_OCTAL_READ_STATUS_REG_CMD  0x05FA /* Read Status Register */
 #define MX66_OCTAL_SECTOR_ERASE_CMD     0x21DE /* Sector Erase */
 #define MX66_OCTAL_WRITE_ENABLE_CMD     0x06F9 /* Write Enable */
-#define MX66_WRITE_CFG_REG_2_CMD        0x72   /* Write Configuration Register 2 */
+#define MX66_WRITE_CFG_REG_2_CMD        0x72   /* Write Configuration Register 2 (SPI) */
+#define MX66_OCTAL_READ_CFG_REG_2_CMD   0x718E /* Read Configuration Register 2 (OPI) */
 
 /* Common SPI commands */
 #define READ_STATUS_REG_CMD         0x05
@@ -56,16 +57,25 @@ extern "C" {
 #define READ_ID_CMD                 0x9F   /* JEDEC Read ID */
 
 /* ============================================================================
- * Dummy clock cycles — GD55LX01GE (OPI DTR mode)
+ * XSPI2 clock prescaler (ck_ker_xspi2 = HCLK = 200 MHz, f_SCLK = f_ker / (P+1))
  * ============================================================================ */
-#define GD55_DUMMY_CLOCK_CYCLES_READ            16  /* DTR Read: Config Byte<1> default = 16 */
-#define GD55_DUMMY_CLOCK_CYCLES_READ_OCTAL      8   /* RDSR in DTR OPI: 8 dummy cycles */
+#define XSPI2_CLK_PRESCALER_INIT        3U  /* 50 MHz during SPI detect & config */
+#define XSPI2_CLK_PRESCALER_RUN         0U  /* 200 MHz in Octal DTR mode */
 
 /* ============================================================================
- * Dummy clock cycles — MX66UM1G45G (OctaBus DTR mode)
+ * Dummy clock cycles — GD55LX01GE (OPI DTR mode @ 200 MHz)
+ * Datasheet Table 10 (TFBGA-24): >=16 dummy cycles required for 200 MHz DTR.
  * ============================================================================ */
-#define MX66_DUMMY_CLOCK_CYCLES_READ            6   /* DTR Read: 6 dummy cycles */
-#define MX66_DUMMY_CLOCK_CYCLES_READ_OCTAL      6   /* RDSR in OPI DTR: 6 dummy cycles */
+#define GD55_DUMMY_CLOCK_CYCLES_READ            16  /* DTR Read: VCR Byte<1> = 0x10 (16) */
+#define GD55_DUMMY_CLOCK_CYCLES_READ_OCTAL      8   /* RDSR/RDID in DTR OPI: 8 dummy */
+
+/* ============================================================================
+ * Dummy clock cycles — MX66UM1G45G (OctaBus DTR mode @ 200 MHz)
+ * Datasheet Table 9-3-1: DC[2:0]=000 (20 dummy) is required for 200 MHz DTR.
+ * Register reads in OPI DTR use 5 dummy cycles (matches ST MX66 BSP 5U).
+ * ============================================================================ */
+#define MX66_DUMMY_CLOCK_CYCLES_READ            20  /* DTR Read: matches CR2 DC=000 (20) */
+#define MX66_DUMMY_CLOCK_CYCLES_READ_OCTAL      5   /* RDSR/RDCR2 in OPI DTR: 5 dummy */
 
 /* Auto-polling values */
 #define WRITE_ENABLE_MATCH_VALUE    0x02
@@ -81,16 +91,22 @@ extern "C" {
  * ============================================================================ */
 #define GD55_CFG_ADDR_IO_MODE       0x00000000  /* Byte<0>: I/O mode */
 #define GD55_CFG_VAL_OCTAL_DTR_DQS  0xE7        /* Octal DTR with DQS */
-#define GD55_CFG_ADDR_DUMMY_CYCLE   0x00000001  /* Byte<1>: Dummy cycle config (default 0x10=16) */
+#define GD55_CFG_ADDR_DUMMY_CYCLE   0x00000001  /* Byte<1>: Dummy cycle config */
+#define GD55_CFG_VAL_DC_16_CYCLES   0x10        /* 16 dummy cycles (max 200 MHz DTR) */
 
 /* ============================================================================
  * Configuration Register values — MX66UM1G45G
  * ============================================================================ */
-#define MX66_CFG_ADDR_IO_MODE       0x00000000  /* Configuration Register 2 */
+#define MX66_CFG_ADDR_IO_MODE       0x00000000  /* CR2 DOPI/SOPI */
 #define MX66_CFG_VAL_OCTAL_DTR      0x02        /* Enable Octal DTR mode */
+#define MX66_CFG_ADDR_DUMMY_CYCLE   0x00000300  /* CR2 dummy-cycle select */
+#define MX66_CFG_VAL_DC_20_CYCLES   0x00        /* DC[2:0]=000 → 20 dummy (max 200 MHz DTR) */
 
-/* Memory delay */
-#define MEMORY_REG_WRITE_DELAY      40
+/* Memory delay (ms). Volatile CR2/WVCR settle is ns-scale (MX tW2V=40ns);
+ * 1 ms covers that and soft-reset tREADY2/tRST (40 us) with margin. */
+#define MEMORY_CFG_WRITE_DELAY_MS   1U
+#define MEMORY_SWRESET_DELAY_MS     1U
+#define MEMORY_REG_WRITE_DELAY      MEMORY_CFG_WRITE_DELAY_MS  /* legacy alias */
 #define MEMORY_PAGE_PROG_DELAY      2
 
 /* ============================================================================

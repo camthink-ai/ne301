@@ -49,24 +49,27 @@
 #define NETIF_4G_CAT1_PPP_SEND_TIMEOUT      (50)
 #define NETIF_4G_CAT1_TRY_CNT               (3)
 
-#define NETIF_USB_ECM_IS_ENABLE             (1)
-#define NETIF_USB_ECM_ACTIVATE_TIMEOUT_MS   (30000)
-#define NETIF_USB_ECM_DHCP_TIMEOUT_MS       (30000)
-#define NETIF_USB_ECM_UP_TIMEOUT_MS         (3000)
-#define NETIF_USB_ECM_STABLE_TIME_MS        (3000)
-#define NETIF_USB_ECM_STABLE_TIMEOUT_MS     (30000)
-#define NETIF_USB_ECM_DEFAULT_IP_MODE       (NETIF_IP_MODE_DHCP)
-#define NETIF_USB_ECM_DEFAULT_IP            {192, 168, 10, 100}
-#define NETIF_USB_ECM_DEFAULT_MASK          {255, 255, 255, 0}
-#define NETIF_USB_ECM_DEFAULT_GW            {192, 168, 10, 1}
+/* USB RNDIS netif ("ue"): 4G modem uplink over CherryUSB host RNDIS.
+ * The modem must be in RNDIS usbnet mode (Quectel AT+QCFG). */
+#define NETIF_USB_RNDIS_IS_ENABLE            (1)
+#define NETIF_USB_RNDIS_ACTIVATE_TIMEOUT_MS  (30000)
+#define NETIF_USB_RNDIS_DHCP_TIMEOUT_MS      (30000)
+#define NETIF_USB_RNDIS_UP_TIMEOUT_MS        (3000)
+#define NETIF_USB_RNDIS_STABLE_TIME_MS       (3000)
+#define NETIF_USB_RNDIS_DEFAULT_IP_MODE      (NETIF_IP_MODE_DHCP)
+#define NETIF_USB_RNDIS_DEFAULT_IP           {192, 168, 10, 100}
+#define NETIF_USB_RNDIS_DEFAULT_MASK         {255, 255, 255, 0}
+#define NETIF_USB_RNDIS_DEFAULT_GW           {192, 168, 10, 1}
 #if defined(STM32N6_DK_BOARD)
-    #define NETIF_USB_ECM_IS_CAT1_MODULE        (0)
+    #define NETIF_USB_RNDIS_IS_CAT1_MODULE       (0)
 #else
-    #define NETIF_USB_ECM_IS_CAT1_MODULE        (1)
+    /* Production board: the USB net device is the on-board EG912U CAT1
+     * modem — init it over the AT UART (identity/SIM/signal, RNDIS mode). */
+    #define NETIF_USB_RNDIS_IS_CAT1_MODULE       (1)
 #endif
 
 #ifndef NETIF_WIFI_HALOW_IS_ENABLE
-#define NETIF_WIFI_HALOW_IS_ENABLE          (1)
+#define NETIF_WIFI_HALOW_IS_ENABLE            (1)
 #endif
 #define NETIF_WIFI_HALOW_DEFAULT_TX_PWR       (0)
 #define NETIF_WIFI_HALOW_DEFAULT_SCAN_DWELL   (30)
@@ -93,7 +96,11 @@
 #define NETIF_NAME_WIFI_HALOW               "hw"
 #define NETIF_NAME_ETH_WAN                  "wn"
 #define NETIF_NAME_4G_CAT1                  "4g"
-#define NETIF_NAME_USB_ECM                  "ue"
+#define NETIF_NAME_USB_RNDIS                "ue"
+#ifndef NETIF_USB_DEV_IS_ENABLE
+#define NETIF_USB_DEV_IS_ENABLE              (1)
+#endif
+#define NETIF_NAME_USB_DEV                  "ud"
 #if NETIF_ETH_WAN_IS_ENABLE
 #define NETIF_DEFAULT_NETIF_NAME            NETIF_NAME_ETH_WAN
 #else
@@ -297,6 +304,31 @@ typedef enum {
 typedef void (*netif_ap_client_event_cb_t)(netif_ap_client_event_t event,
                                            const uint8_t mac_addr[6]);
 
+/// @brief Network interface event, fanned out by nm_report_netif_event().
+///        IF_* come from controlled nm up/down paths (CLI / web / service),
+///        LINK_* come from the drivers' own link monitoring (cable pulled,
+///        router gone, USB unplug, firmware self-heal).
+typedef enum {
+    NETIF_EVT_IF_UP = 0,                ///< Controlled UP completed (nm up / CFG_EX auto-up, incl. service reconnect)
+    NETIF_EVT_IF_DOWN,                  ///< Controlled DOWN/UNINIT completed (user-intended shutdown)
+    NETIF_EVT_LINK_UP,                  ///< Link recovered autonomously (driver self-heal, USB plug-in)
+    NETIF_EVT_LINK_DOWN,                ///< Link lost unexpectedly (cable pulled, router off, USB unplug)
+    NETIF_EVT_AP_STA_CONNECTED,         ///< AP-mode station associated (data = const uint8_t mac[6])
+    NETIF_EVT_AP_STA_DISCONNECTED,      ///< AP-mode station left (data = const uint8_t mac[6])
+    NETIF_EVT_MAX,
+} netif_event_id_t;
+
+/// @brief Netif event callback. Invoked in the reporting driver's context
+///        (SDK event thread, ISR thread, USB thread...) — keep it short and
+///        non-blocking (update a flag / set an event; no netif calls, no
+///        waits). data is only valid during the call.
+/// @param if_name Interface name ("wl"/"ap"/"hw"/"wn"/"4g"/"ue"/"ud")
+/// @param event Event kind
+/// @param data Event payload (AP_STA_*: const uint8_t mac[6], else NULL)
+/// @param user_ctx Context registered with nm_subscribe_netif_event()
+typedef void (*netif_event_cb_t)(const char *if_name, netif_event_id_t event,
+                                 const void *data, void *user_ctx);
+
 /// @brief Network interface status
 typedef struct {
     const char *if_name;                    // Network interface name
@@ -398,6 +430,49 @@ int nm_get_netif_cfg(const char *if_name, netif_config_t *netif_cfg);
 /// @return Error code
 int nm_set_netif_cfg(const char *if_name, netif_config_t *netif_cfg);
 
+/// @brief Check whether @p ip_h is a usable host under @p mask_h
+///        (both host byte order).
+///        Rejects: zero mask, discontinuous mask (must be contiguous
+///        leading 1s then 0s), zero network prefix, network address
+///        (host bits all 0), and directed broadcast (host bits all 1).
+/// @return 1 usable, 0 invalid
+int nm_ipv4_usable_host(uint32_t ip_h, uint32_t mask_h);
+
+/// @brief Validate a static IPv4 IP/mask[/gateway] triplet (octet arrays).
+///        IP must pass nm_ipv4_usable_host. When @p gw is non-NULL it must
+///        also be a usable host under the same mask and share the subnet.
+/// @return 1 valid, 0 invalid
+int nm_ipv4_static_config_valid(const uint8_t ip[4], const uint8_t mask[4],
+                                const uint8_t gw[4]);
+
+/// @brief Validate a hotspot (AP) address plan as stored in the network
+///        service config (dotted-quad strings).
+///        Requirements: both parse; netmask non-zero, contiguous and no
+///        longer than /24 (the AP DHCP pool is the plan's first three
+///        octets + host octets 100..250, which must stay inside the
+///        subnet — see dhcpserver.c); IP itself a usable host address
+///        (not the network / directed broadcast address).
+///        Empty strings are NOT valid (they mean "factory plan").
+/// @param ip_str Dotted-quad IP string
+/// @param mask_str Dotted-quad netmask string
+/// @return 1 valid, 0 invalid
+int nm_wifi_ap_addr_valid(const char *ip_str, const char *mask_str);
+
+/// @brief Resolve the hotspot (AP) addressing plan: the persisted
+///        wifi_ap_ip/netmask (web-configurable) when valid, else the
+///        factory plan (NETIF_WIFI_AP_DEFAULT_IP/_MASK, 192.168.10.10/24).
+///        Single source of truth for the AP address across boot apply,
+///        the web API and the USB "ud" follow-AP mode.
+/// @param ip_out Resolved AP IP (non-NULL)
+/// @param mask_out Resolved AP netmask (non-NULL)
+/// @param client_out Optional (NULL allowed): the fixed lease handed to the
+///        USB PC in follow-AP mode — the plan's first three octets with
+///        host octet .251 (outside the AP DHCP pool), stepped to .252 when
+///        it would collide with the AP IP itself.
+/// @return Error code (0 = success)
+int nm_wifi_ap_addr_plan(ip4_addr_t *ip_out, ip4_addr_t *mask_out,
+                         ip4_addr_t *client_out);
+
 /// @brief Initialize network interface
 /// @param if_name Network interface name
 /// @return Error code
@@ -444,6 +519,25 @@ const char *nm_get_set_default_netif_name(void);
 /// @return Error code
 int nm_ctrl_set_dns_server(int idx, uint8_t *dns_server);
 
+/* NTP server name row size for nm_sntp_apply_config(). Must stay equal to
+ * NTP_SERVER_NAME_MAX_LEN in json_config_mgr.h — a _Static_assert in
+ * netif_manager.c enforces it at compile time. */
+#define NM_SNTP_SERVER_NAME_MAX_LEN     64
+
+/// @brief Apply an NTP configuration to the lwIP SNTP client at runtime:
+///        stop SNTP, re-point the server table (names are copied into a
+///        persistent buffer — lwIP stores pointers, not strings), restart
+///        polling when enabled. An enable/restart fires one sync immediately.
+/// @param servers Server name rows (empty first char = unused slot); NULL only allowed when count is 0
+/// @param count Number of rows (clamped to SNTP_MAX_SERVERS)
+/// @param enable Non-zero to run the SNTP client, 0 to stop it
+/// @return 0 on success, negative on invalid params
+int nm_sntp_apply_config(const char servers[][NM_SNTP_SERVER_NAME_MAX_LEN], uint8_t count, int enable);
+
+/// @brief Whether the lwIP SNTP client is currently running
+/// @return 1 if running, 0 otherwise
+int nm_sntp_is_running(void);
+
 /// @brief Get DNS server (maximum number is DNS_MAX_SERVERS)
 /// @param idx DNS server index
 /// @param dns_server DNS server address
@@ -470,6 +564,13 @@ int nm_wireless_update_scan_result(uint32_t timeout);
 /// @brief Update wireless scan result for specified interface
 int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout);
 
+/// @brief Like nm_wireless_update_scan_result_ex; full_channel selects softAP
+///        tear-down (1) vs same-channel keep-AP scan (0). HaLow ignores the flag.
+int nm_wireless_update_scan_result_mode(const char *if_name, uint32_t timeout, int full_channel);
+
+/// @brief Re-home WiFi softAP onto channel when UP and mismatched.
+int nm_wifi_ap_align_to_channel(uint8_t channel);
+
 /// @brief Print wireless scan result
 /// @param if_name Interface name (NULL for legacy Wi-Fi channel print)
 /// @param scan_result Scan result
@@ -493,6 +594,28 @@ int nm_unsubscribe_ap_client_event(netif_ap_client_event_cb_t cb);
 /// @param event Association event kind
 /// @param mac_addr Station MAC, 6 bytes
 void nm_report_ap_client_event(netif_ap_client_event_t event, const uint8_t mac_addr[6]);
+
+/// @brief Subscribe to generic netif events (link up/down, controlled
+///        up/down, AP station join/leave). Every registered callback is
+///        invoked for each event; the same callback may not be registered
+///        twice. Callbacks run in the reporting driver's context.
+/// @param cb Callback (non-NULL)
+/// @param user_ctx Opaque context passed back to the callback (may be NULL)
+/// @return AICAM_OK on success, negative aicam_result_t otherwise
+int nm_subscribe_netif_event(netif_event_cb_t cb, void *user_ctx);
+
+/// @brief Remove a netif event subscription
+/// @param cb Previously registered callback
+/// @return AICAM_OK on success, negative aicam_result_t otherwise
+int nm_unsubscribe_netif_event(netif_event_cb_t cb, void *user_ctx);
+
+/// @brief Internal: fan a netif event out to all subscribers. Called by the
+///        netif manager (controlled up/down transitions) and by the drivers
+///        (link monitoring) — not part of the application API.
+/// @param if_name Interface name
+/// @param event Event kind
+/// @param data Event payload (AP_STA_*: const uint8_t mac[6], else NULL)
+void nm_report_netif_event(const char *if_name, netif_event_id_t event, const void *data);
 
 #ifdef __cplusplus
 }

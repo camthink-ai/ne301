@@ -60,9 +60,17 @@ Custom/Common/Lib/SiliconLabs_SDK*/**/*.slcc
 .claude/
 CLAUDE.md
 .codegraph/
+.zcodeignore
+.codex/
+.zcode/
 
 # Python cache files
 __pycache__/
 
 # API test artifacts (agent guide + results archive)
 .test/
+test/
+tools/
+outputs/
+
+Docs/st-fae-report-*

@@ -16,8 +16,9 @@ import { Switch } from '@/components/ui/switch';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Input } from '@/components/ui/input';
 import WifiReloadMask from '@/components/wifi-reload-mask';
+import NetworkAutoReconnectBanner from '@/components/network-auto-reconnect-banner';
 import { sleep, retryFetch } from '@/utils';
-import { isValidPoeIp } from '@/utils/verify';
+import { isValidStaticIpv4Config } from '@/utils/verify';
 import { toast } from 'sonner';
 import systemSettings from '@/services/api/systemSettings';
 import { useLanguage } from '@/hooks/useLanguageProvider';
@@ -97,6 +98,7 @@ export default function HalowNetworkPage() {
     const {
         getHalowStaReq,
         getHalowInfoReq,
+        cancelAutoReconnectReq,
         setHalowRegionReq,
         scanHalow,
         setHalow,
@@ -113,6 +115,8 @@ export default function HalowNetworkPage() {
     const [supportedRegions, setSupportedRegions] = useState<string[]>(['us', 'eu', 'cn', 'jp', 'au']);
     const [currentHalowData, setCurrentHalowData] = useState<HalowData | null>(null);
     const [otherHalowDataList, setOtherHalowDataList] = useState<HalowData[]>([]);
+    const [autoReconnecting, setAutoReconnecting] = useState(false);
+    const [cancellingReconnect, setCancellingReconnect] = useState(false);
     const [isConnectDialogOpen, setIsConnectDialogOpen] = useState(false);
     const [isPasswordVisible, setIsPasswordVisible] = useState(false);
     const [halowPassword, setHalowPassword] = useState('');
@@ -207,6 +211,7 @@ export default function HalowNetworkPage() {
 
         const unknown: HalowData[] = data.scan_results?.unknown_networks ?? [];
         setOtherHalowDataList(filterOtherNetworks(unknown, connected));
+        setAutoReconnecting(!!data.auto_reconnecting);
     }, []);
 
     const getHalowSta = useCallback(async (showSkeleton = true) => {
@@ -316,6 +321,29 @@ export default function HalowNetworkPage() {
         loadHalowIp();
     }, [getHalowSta, loadHalowRadio, loadHalowIp]);
 
+    useEffect(() => {
+        if (!autoReconnecting) return undefined;
+        const id = window.setInterval(() => {
+            getHalowStaReq()
+                .then((res) => applyStaResponse(res.data))
+                .catch(() => { /* keep banner */ });
+        }, 5000);
+        return () => window.clearInterval(id);
+    }, [autoReconnecting, getHalowStaReq, applyStaResponse]);
+
+    const handleCancelAutoReconnect = async () => {
+        try {
+            setCancellingReconnect(true);
+            await cancelAutoReconnectReq({ type: 'halow' });
+            setAutoReconnecting(false);
+            await getHalowSta(false);
+        } catch (error) {
+            console.error('cancelAutoReconnect', error);
+        } finally {
+            setCancellingReconnect(false);
+        }
+    };
+
     const reloadMask = async (
         fetchFn: () => Promise<any>,
         loadingTime: number,
@@ -354,6 +382,10 @@ export default function HalowNetworkPage() {
     };
 
     const openConnectDialog = (data: HalowData) => {
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         setHalowInfo(data);
         if (data.security !== 'open') {
             setIsConnectDialogOpen(true);
@@ -364,6 +396,10 @@ export default function HalowNetworkPage() {
 
     const handleConnect = async (data: HalowData) => {
         if (!data) return;
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         if (!isValidatePassword(halowPassword, 8, 63) && data.security !== 'open') {
             setIsErrorPassword(true);
             return;
@@ -388,6 +424,10 @@ export default function HalowNetworkPage() {
     };
 
     const handleQuickConnect = async (data: HalowData) => {
+        if (autoReconnecting) {
+            toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+            return;
+        }
         const connectFn = () => setHalow({
             interface: 'halow',
             ssid: data.ssid,
@@ -418,7 +458,7 @@ export default function HalowNetworkPage() {
         if (ipConfig.ip_mode !== 'static') {
             return true;
         }
-        if (!isValidPoeIp(ipConfig.ip_address) || !isValidPoeIp(ipConfig.netmask) || !isValidPoeIp(ipConfig.gateway)) {
+        if (!isValidStaticIpv4Config(ipConfig.ip_address, ipConfig.netmask, ipConfig.gateway)) {
             toast.error(i18n._('errors.poe.parameter_configuration_error'));
             return false;
         }
@@ -885,6 +925,12 @@ export default function HalowNetworkPage() {
 
             {isLoading && <CommunicationSkeleton />}
             {!isLoading && (
+                <>
+                <NetworkAutoReconnectBanner
+                  active={autoReconnecting}
+                  cancelling={cancellingReconnect}
+                  onCancel={handleCancelAutoReconnect}
+                />
                 <div className="relative">
                     <Button
                       variant="ghost"
@@ -988,6 +1034,7 @@ export default function HalowNetworkPage() {
                     {networkConfigSection()}
                     {radioSettingsSection()}
                 </div>
+                </>
             )}
             {connectDialog()}
             {forgetNetworkDialog()}

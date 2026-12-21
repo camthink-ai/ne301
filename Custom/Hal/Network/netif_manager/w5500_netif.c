@@ -4,6 +4,7 @@
 #include "lwip/etharp.h"
 #include "lwip/dhcp.h"
 #include "lwip/netifapi.h"
+#include "lwip/tcpip.h"
 #include "Log/debug.h"
 #include "dhcpserver.h"
 #include "mem.h"
@@ -233,6 +234,9 @@ void w5500_isr_thread(void *arg)
                     w5500_is_need_reinit = 1;
                     osMutexRelease(w5500_mutex);
                     netif_manager_change_default_if();
+                    /* Cable pulled / chip reset: report outside w5500_mutex so
+                     * subscribers are free to take their own locks. */
+                    nm_report_netif_event(NETIF_NAME_ETH_WAN, NETIF_EVT_LINK_DOWN, NULL);
                     goto isr_thread_exit_check;
                 }
             }
@@ -456,9 +460,11 @@ int w5500_netif_up(void)
     }
 
     if (eth_config.ip_mode == NETIF_IP_MODE_DHCP) {    // DHCP client Mode
+        LOCK_TCPIP_CORE();
         ip_addr_set_zero_ip4(&(eth_netif.ip_addr));
         ip_addr_set_zero_ip4(&(eth_netif.netmask));
         ip_addr_set_zero_ip4(&(eth_netif.gw));
+        UNLOCK_TCPIP_CORE();
 
         ret = netifapi_dhcp_start(&eth_netif);
         if (ret == ERR_OK) {

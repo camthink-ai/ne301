@@ -24,6 +24,17 @@ typedef struct {
 } ota_service_context_t;
 
 static ota_service_context_t g_ota_service = {0};
+static volatile aicam_bool_t s_ota_upload_in_progress = AICAM_FALSE;
+
+aicam_bool_t ota_is_upload_in_progress(void)
+{
+    return s_ota_upload_in_progress;
+}
+
+void ota_set_upload_in_progress(aicam_bool_t in_progress)
+{
+    s_ota_upload_in_progress = in_progress;
+}
 
 /* ==================== OTA Interface Wrappers ==================== */
 

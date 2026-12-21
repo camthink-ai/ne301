@@ -9,6 +9,7 @@
 
 #include "aicam_types.h"
 #include "service_interfaces.h"
+#include "json_config_mgr.h"   /* video_stream_param_t for apply_stream_params */
 #include "video_pipeline.h"
 #include "video_ai_node.h"
 #include "video_camera_node.h"
@@ -181,6 +182,20 @@ aicam_bool_t ai_pipeline_is_running(void);
  * @return Initialization status
  */
 aicam_bool_t ai_pipeline_is_initialized(void);
+
+/**
+ * @brief Mark entry into / exit from a temporary pipeline stop-reconfig-restart window.
+ *        Nestable; while active, Video Hub auto-restart and preview heal paths will not
+ *        prematurely start the pipeline.
+ */
+void ai_pipeline_reconfig_enter(void);
+void ai_pipeline_reconfig_exit(void);
+
+/**
+ * @brief Check if AI pipeline is currently undergoing model reload or stream reconfiguration
+ * @return AICAM_TRUE while a temporary stop/reconfig/restart is in progress
+ */
+aicam_bool_t ai_pipeline_is_reconfiguring(void);
 
 /**
  * @brief Get AI node handle
@@ -430,6 +445,17 @@ aicam_result_t ai_color_convert(const uint8_t *src_data,
                                 uint8_t **dst_data,
                                 uint32_t* dst_size,
                                 uint32_t dst_format);
+
+/**
+ * @brief Apply video stream parameters live (resolution / bitrate / gop)
+ * @param override When non-NULL, apply exactly this configuration (the API
+ *        handler passes the just-saved values so no NVS re-read can race a
+ *        still-persisting field and produce a mixed resolution+bitrate);
+ *        NULL reads the persisted configuration.
+ * @return aicam_result_t AICAM_OK when applied
+ */
+aicam_result_t ai_service_apply_stream_params(const video_stream_param_t *override);
+
 
 /**
  * @brief Single image inference with drawing

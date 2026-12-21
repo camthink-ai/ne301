@@ -30,6 +30,7 @@
 #include "lwip/err.h"
 #include "lwip/pbuf.h"
 #include "lwip/udp.h"
+#include "lwip/tcpip.h"
 #include "lwip/mem.h"
 #include "lwip/ip_addr.h"
 
@@ -749,12 +750,24 @@ void dhcps_start(struct netif *netif)
 {
     if (netif == NULL) return;
 
+    /* Single-instance server: the lease table, pool cursor and pcb are
+     * file-scope state. Refuse to silently steal the server from another
+     * netif (e.g. AP up + USB device 'ud' start would otherwise break the
+     * AP's clients). */
+    if (dhcps_pcb != NULL && dhcps_netif != NULL && dhcps_netif != netif) {
+        DHCPS_INFO("start on %c%c%d refused: already serving %c%c%d\r\n",
+                   netif->name[0], netif->name[1], netif->num,
+                   dhcps_netif->name[0], dhcps_netif->name[1], dhcps_netif->num);
+        return;
+    }
+
     dhcps_netif = netif;
 
     if (s_lease_mutex == NULL) {
         s_lease_mutex = osMutexNew(NULL);
     }
 
+    LOCK_TCPIP_CORE();
     if (dhcps_pcb != NULL) {
         udp_remove(dhcps_pcb);
         dhcps_pcb = NULL;
@@ -762,6 +775,7 @@ void dhcps_start(struct netif *netif)
 
     dhcps_pcb = udp_new();
     if (dhcps_pcb == NULL) {
+        UNLOCK_TCPIP_CORE();
         DHCPS_INFO("start: udp_new failed\r\n");
         return;
     }
@@ -779,8 +793,21 @@ void dhcps_start(struct netif *netif)
 
     dhcps_pcb->netif_idx = netif->num + 1;
     ip_set_option(dhcps_pcb, SOF_BROADCAST);
-    udp_bind(dhcps_pcb, &netif->ip_addr, DHCPS_SERVER_PORT);
+    /* The USB RNDIS netif ("ud") runs its own DHCP server on the SAME IP
+     * and port (shared-subnet plan: one web address for hotspot + USB).
+     * udp_bind() rejects a duplicate IP:port unless BOTH pcbs set
+     * SOF_REUSEADDR — incoming traffic is then split by pcb->netif_idx. */
+    ip_set_option(dhcps_pcb, SOF_REUSEADDR);
+    err_t bind_err = udp_bind(dhcps_pcb, &netif->ip_addr, DHCPS_SERVER_PORT);
+    if (bind_err != ERR_OK) {
+        udp_remove(dhcps_pcb);
+        dhcps_pcb = NULL;
+        UNLOCK_TCPIP_CORE();
+        DHCPS_INFO("start: udp_bind failed (%d) — another DHCP server holds this IP:port\r\n", bind_err);
+        return;
+    }
     udp_recv(dhcps_pcb, handle_dhcp, NULL);
+    UNLOCK_TCPIP_CORE();
 
     DHCPS_INFO("started on %u.%u.%u.%u/%u.%u.%u.%u, pool .%u-.%u\r\n",
                (unsigned)ip4_addr1(&netif->ip_addr), (unsigned)ip4_addr2(&netif->ip_addr),
@@ -792,13 +819,22 @@ void dhcps_start(struct netif *netif)
 
 void dhcps_stop(struct netif *netif)
 {
-    (void)netif;
+    /* Only the owner may stop the single-instance server. */
+    if (dhcps_netif != NULL && netif != NULL && dhcps_netif != netif) {
+        DHCPS_INFO("stop on %c%c%d ignored: server owned by %c%c%d\r\n",
+                   netif->name[0], netif->name[1], netif->num,
+                   dhcps_netif->name[0], dhcps_netif->name[1], dhcps_netif->num);
+        return;
+    }
 
+    LOCK_TCPIP_CORE();
     if (dhcps_pcb != NULL) {
         udp_disconnect(dhcps_pcb);
         udp_remove(dhcps_pcb);
         dhcps_pcb = NULL;
     }
+    dhcps_netif = NULL;
+    UNLOCK_TCPIP_CORE();
 
     lease_lock();
     memset(dhcps_client, 0, sizeof(dhcps_client));

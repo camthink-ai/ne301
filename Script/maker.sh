@@ -4,6 +4,7 @@
 # Usage: ./maker.sh <command> [options]
 # Commands:
 #   flash <file> [flash_addr]        - Flash file to device via SWD (ST-LINK)
+#   flash-usb [options]              - Every N6 firmware over USB in one run (BOOT0 ON)
 #   sign <bin_file>                   - Sign binary file for secure boot
 #   hex <bin_file> <hex_addr>         - Convert binary to hex file with specified address
 
@@ -39,12 +40,14 @@ show_usage() {
     echo ""
     echo "Commands:"
     echo "  flash <file> [flash_addr]        Flash via ST-LINK (SWD) with external loader"
+    echo "  flash-usb [options]              Every N6 firmware over USB in one run (BOOT0 ON)"
     echo "  sign <bin_file>                   Sign binary file for secure boot"
     echo "  hex <bin_file> <hex_addr>         Convert binary to hex file with address"
     echo ""
     echo "Examples:"
     echo "  $0 flash firmware.bin 0x70100000    # Flash binary to QSPI flash"
     echo "  $0 flash firmware.hex               # Flash HEX file (address embedded)"
+    echo "  $0 flash-usb                        # USB one-click download (see Script/usb_flash.py)"
     echo "  $0 sign firmware.bin                # Sign binary file"
     echo "  $0 hex firmware.bin 0x70100000      # Convert binary to hex with address"
     echo ""
@@ -197,60 +200,21 @@ flash_file() {
     return $flash_result
 }
 
-# Function to flash via USB DFU (no external loader)
+# Function to flash every N6 firmware over USB in one run (no ST-LINK).
+# The board is started with BOOT0 ON: the boot ROM loads the OpenBootloader, which
+# programs all the partitions of the layout built by usb_flash.py (same tool as `make usb-flash`).
+# The STM32N6 has no internal flash, so there is no "single file at an address" over USB:
+# the former implementation of this command could only fail on this device.
 flash_file_usb() {
-    local file_path="$1"
-    local flash_addr="$2"
-
-    print_info "Starting USB DFU flash..."
-    print_info "File: $file_path"
-
-    if [ ! -f "$file_path" ]; then
-        print_error "File '$file_path' not found!"
-        return 1
-    fi
-
-    local file_ext="${file_path##*.}"
-    local file_name=$(basename "$file_path")
-
-    if [ "$file_ext" = "hex" ]; then
-        print_info "Detected HEX file: $file_name"
-        FLASH_CMD="$FLASHER -c port=USB1 mode=HOTPLUG -hardRst -w $file_path"
-    elif [ "$file_ext" = "bin" ]; then
-        print_info "Detected BIN file: $file_name"
-        if [ -z "$flash_addr" ]; then
-            print_error "Binary file requires explicit flash address in USB mode"
-            print_info "Usage: $0 flash-usb $file_path <address>"
-            return 1
-        fi
-        if [[ ! "$flash_addr" =~ ^0x[0-9a-fA-F]+$ ]]; then
-            print_error "Invalid flash address format. Must be hexadecimal starting with 0x"
-            print_info "Example: 0x08000000"
-            return 1
-        fi
-        # For USB DFU, only allow internal Flash addresses (0x08xxxxxx). Reject external XSPI (0x7xxxxxxx)
-        if [[ "$flash_addr" =~ ^0x7[0-9a-fA-F]+$ ]]; then
-            print_error "USB DFU does not support external QSPI address $flash_addr, please use SWD and load external loader"
-            print_info "Example: $0 flash $file_path 0x70100000"
-            return 1
-        fi
-        if [[ ! "$flash_addr" =~ ^0x08[0-9a-fA-F]+$ ]]; then
-            print_warning "Address $flash_addr does not look like internal Flash (0x08xxxxxx), USB mode may fail"
-        fi
-        FLASH_CMD="$FLASHER -c port=USB1 mode=HOTPLUG -hardRst -w $file_path $flash_addr"
-    else
-        print_error "Unsupported file type: $file_ext"
-        print_info "Supported types: .bin, .hex"
-        return 1
-    fi
-
-    print_info "Executing: $FLASH_CMD"
+    local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    print_info "USB one-click download of every N6 firmware..."
+    print_info "The board must be started with BOOT0 ON and connected over USB."
     echo ""
-    if $FLASH_CMD; then
-        print_success "USB DFU flash completed!"
+    if python "$script_dir/usb_flash.py" "$@"; then
+        print_success "USB download completed! Set the BOOT0 switch back and power the board off and on."
         return 0
     else
-        print_error "USB DFU flash failed!"
+        print_error "USB download failed!"
         return 1
     fi
 }
@@ -372,17 +336,11 @@ main() {
             ;;
 
         "flash-usb")
-            if [ $# -lt 2 ] || [ $# -gt 3 ]; then
-                print_error "flash-usb requires 1 or 2 parameters: <file> [flash_addr]"
-                print_info "Examples:"
-                print_info "  $0 flash-usb app.hex                # HEX (internal Flash)"
-                print_info "  $0 flash-usb app.bin 0x08000000     # BIN to internal Flash"
-                exit 1
-            fi
+            shift                      # the options of usb_flash.py follow the command
             if ! check_dependencies; then
                 exit 1
             fi
-            if flash_file_usb "$2" "$3"; then
+            if flash_file_usb "$@"; then
                 exit 0
             else
                 exit 1

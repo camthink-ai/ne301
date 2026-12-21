@@ -23,7 +23,6 @@
 #include "netif_manager.h"
 #include "cmw_camera.h"
 #include "debug.h"
-#include "usb_otg.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "spi.h"
@@ -52,7 +51,7 @@
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN PFP */
-
+extern void wdg_ewi_irq_capture(uint32_t exc_return, uint32_t entry_sp);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -105,8 +104,8 @@ static void fault_dump_frames(uint32_t exc_return, uint32_t entry_sp)
 /* External variables --------------------------------------------------------*/
 extern DMA_HandleTypeDef handle_HPDMA1_Channel7;
 extern DMA_HandleTypeDef handle_HPDMA1_Channel6;
-extern DMA_HandleTypeDef handle_HPDMA1_Channel1;
-extern DMA_HandleTypeDef handle_HPDMA1_Channel0;
+extern DMA_HandleTypeDef handle_HPDMA1_Channel13;
+extern DMA_HandleTypeDef handle_HPDMA1_Channel12;
 extern JPEG_HandleTypeDef hjpeg;
 extern DMA_NodeTypeDef Node_GPDMA1_Channel6;
 extern DMA_QListTypeDef List_GPDMA1_Channel6;
@@ -138,16 +137,6 @@ extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart3;
 extern UART_HandleTypeDef huart9;
 extern RTC_HandleTypeDef hrtc;
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-extern PCD_HandleTypeDef usbx_pcd_handle;
-#else
-#ifdef UX_HCD_ECM_USE_USB_OTG_HS1
-extern HCD_HandleTypeDef hhcd_USB_OTG_HS1;
-#else
-extern PCD_HandleTypeDef hpcd_USB_OTG_HS1;
-#endif
-#endif
-extern HCD_HandleTypeDef hhcd_USB_OTG_HS2;
 extern XSPI_HandleTypeDef hxspi1;
 extern XSPI_HandleTypeDef hxspi2;
 
@@ -197,6 +186,19 @@ __attribute__((naked)) void HardFault_Handler(void)
   __asm volatile ("mov r0, lr\n"
                   "mov r1, sp\n"
                   "b hardfault_body");
+}
+
+/**
+  * @brief IWDG Early Wakeup Interrupt (~2s before hardware reset).
+  *        Naked entry preserves EXC_RETURN (LR) and stacked-frame SP so
+  *        wdg_ewi_irq_capture() records the exact interrupted PC/LR/BT and
+  *        ThreadX thread state into Backup SRAM, then returns via EXC_RETURN.
+  */
+__attribute__((naked)) void IWDG_IRQHandler(void)
+{
+  __asm volatile ("mov r0, lr\n"
+                  "mov r1, sp\n"
+                  "b wdg_ewi_irq_capture");
 }
 
 __attribute__((noreturn)) static void memmanage_body(uint32_t exc_return, uint32_t entry_sp)
@@ -512,31 +514,31 @@ void GPDMA1_Channel9_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles HPDMA1 Channel 0 global interrupt.
+  * @brief This function handles HPDMA1 Channel 12 global interrupt.
   */
-void HPDMA1_Channel0_IRQHandler(void)
+void HPDMA1_Channel12_IRQHandler(void)
 {
-  /* USER CODE BEGIN HPDMA1_Channel0_IRQn 0 */
+  /* USER CODE BEGIN HPDMA1_Channel12_IRQn 0 */
 
-  /* USER CODE END HPDMA1_Channel0_IRQn 0 */
-  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel0);
-  /* USER CODE BEGIN HPDMA1_Channel0_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel12_IRQn 0 */
+  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel12);
+  /* USER CODE BEGIN HPDMA1_Channel12_IRQn 1 */
 
-  /* USER CODE END HPDMA1_Channel0_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel12_IRQn 1 */
 }
 
 /**
-  * @brief This function handles HPDMA1 Channel 1 global interrupt.
+  * @brief This function handles HPDMA1 Channel 13 global interrupt.
   */
-void HPDMA1_Channel1_IRQHandler(void)
+void HPDMA1_Channel13_IRQHandler(void)
 {
-  /* USER CODE BEGIN HPDMA1_Channel1_IRQn 0 */
+  /* USER CODE BEGIN HPDMA1_Channel13_IRQn 0 */
 
-  /* USER CODE END HPDMA1_Channel1_IRQn 0 */
-  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel1);
-  /* USER CODE BEGIN HPDMA1_Channel1_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel13_IRQn 0 */
+  HAL_DMA_IRQHandler(&handle_HPDMA1_Channel13);
+  /* USER CODE BEGIN HPDMA1_Channel13_IRQn 1 */
 
-  /* USER CODE END HPDMA1_Channel1_IRQn 1 */
+  /* USER CODE END HPDMA1_Channel13_IRQn 1 */
 }
 /**
 * @brief This function handles GPDMA1 Channel 1 global interrupt.
@@ -810,19 +812,8 @@ void SDMMC1_IRQHandler(void)
   /* USER CODE END SDMMC1_IRQn 1 */
 }
 
-/**
-  * @brief This function handles USB1 OTG HS interrupt.
-  */
-void USB2_OTG_HS_IRQHandler(void)
-{
-  /* USER CODE BEGIN USB1_OTG_HS_IRQn 0 */
-
-  /* USER CODE END USB1_OTG_HS_IRQn 0 */
-  HAL_HCD_IRQHandler(&hhcd_USB_OTG_HS2);
-  /* USER CODE BEGIN USB1_OTG_HS_IRQn 1 */
-
-  /* USER CODE END USB1_OTG_HS_IRQn 1 */
-}
+/* USB1/USB2_OTG_HS_IRQHandler: CherryUSB DWC2 ISRs live in
+ * Custom/Hal/usb/usb_glue_stm32n6.c (vector names are N6-specific). */
 
 void XSPI2_IRQHandler(void)
 {
@@ -834,26 +825,6 @@ void XSPI2_IRQHandler(void)
 
     /* USER CODE END XSPI2_IRQn 1 */
 }
-/**
-  * @brief This function handles USB2 OTG HS interrupt.
-  */
-void USB1_OTG_HS_IRQHandler(void)
-{
-  /* USER CODE BEGIN USB2_OTG_HS_IRQn 0 */
-
-  /* USER CODE END USB2_OTG_HS_IRQn 0 */
-  // HAL_PCD_IRQHandler(&hpcd_USB_OTG_HS1);
-  /* USER CODE BEGIN USB2_OTG_HS_IRQn 1 */
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-  HAL_PCD_IRQHandler(&usbx_pcd_handle);
-#else
-#ifdef UX_HCD_ECM_USE_USB_OTG_HS1
-  HAL_HCD_IRQHandler(&hhcd_USB_OTG_HS1);
-#endif
-#endif
-  /* USER CODE END USB2_OTG_HS_IRQn 1 */
-}
-
 /**
   * @brief This function handles RTC secure interrupt.
   */

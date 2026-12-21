@@ -30,6 +30,11 @@ aicam_result_t web_api_register_network_module(void);
 aicam_result_t network_status_handler(http_handler_context_t *ctx);
 
 /**
+ * @brief Cancel background auto-reconnect for a communication type
+ */
+aicam_result_t network_reconnect_cancel_handler(http_handler_context_t *ctx);
+
+/**
  * @brief WiFi STA (Client) status handler
  * @param ctx HTTP request context
  * @return Operation result

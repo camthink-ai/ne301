@@ -69,7 +69,7 @@
     "iou_threshold": 0.45,
     "max_detections": 100,
     "total_boxes": 1344,
-    "mask_size": 32,
+    "mask_size": 64,
     "num_masks": 32
   },
   "runtime": {

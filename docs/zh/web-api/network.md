@@ -12,6 +12,7 @@ title: 网络管理详解
 基础路径: /api/v1/system/network
 
 ┌─ /status                  GET     通讯概览（状态栏用，轻量）
+├─ /reconnect/cancel        POST    取消某一类型的自动重连
 │
 ├─ /wifi/
 │   ├── sta                 GET     WiFi客户端状态 + 网络列表
@@ -120,6 +121,14 @@ switch (current_comm_type) {
 }
 ```
 
+### POST /network/reconnect/cancel
+
+**用途**: 停止某一上行类型的后台自动重连 / 启动重试(直到下一次真实断链或用户主动连接)。自动重连进行中时须先取消再调用 `comm/switch`。
+
+**请求**: `{ "type": "wifi" | "halow" | "cellular" | "poe" }`
+
+**响应 data**: `{ success: true, type, auto_reconnecting: false }`
+
 ---
 
 ## 2. WiFi 客户端 API
@@ -204,17 +213,21 @@ switch (current_comm_type) {
     "enabled": true,
     "state": "up",
     "ssid": "AICamera_AP",
-    "password_set": true,
+    "password": "",
     "security": "open",
     "channel": 6,
-    "ip_address": "192.168.4.1",
+    "ip_address": "192.168.10.10",
+    "ap_ip": "192.168.10.10",
+    "ap_netmask": "255.255.255.0",
     "mac_address": "AA:BB:CC:DD:EE:FF",
     "ap_sleep_time": 1800
   }
 }
 ```
 
-> **说明**：本固件版本热点不再支持设置密码——始终以开放方式运行（WiFi 芯片固件限制：AP 设置密码后，STA 无法连接网络）。`password_set` 仅反映配置中是否存有密码，不会生效。`ap_sleep_time` 仅接受固定档位 0（永不）/ 600 / 1200 / 1800 秒。
+> **说明**：本固件版本热点不再支持设置密码——始终以开放方式运行（WiFi 芯片固件限制：AP 设置密码后，STA 无法连接网络）。`password` 仅反映配置中存有的密码，不会生效。`ap_sleep_time` 仅接受固定档位 0（永不）/ 600 / 1200 / 1800 秒。
+
+> **地址**：`ip_address` 为接口当前实际地址；`ap_ip` / `ap_netmask` 为已配置的地址方案（下次 AP 启动时生效），可通过 POST `/network/wifi/config` 修改，未配置时为出厂方案 192.168.10.10/24。USB 网卡"跟随热点"模式会镜像该方案（USB 电脑租约 `<ap_ip 前三字节>.251`，避开热点 DHCP 池 100..250）。
 
 ---
 
@@ -234,6 +247,17 @@ switch (current_comm_type) {
 }
 ```
 
+热点地址示例（AP 模式）：
+```json
+{
+  "interface": "ap",
+  "ssid": "AICamera_AP",
+  "ap_sleep_time": 600,
+  "ip_address": "192.168.20.10",
+  "netmask": "255.255.255.0"
+}
+```
+
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | interface | string | 是 | `wl`=客户端, `ap`=热点 |
@@ -241,6 +265,8 @@ switch (current_comm_type) {
 | password | string | 否 | STA：密码 (8-63字符，开放网络留空)。AP：接受并存储但**不生效**——本固件版本热点始终以开放方式运行 |
 | bssid | string | 否 | 目标BSSID |
 | ap_sleep_time | number | 否 | 热点空闲休眠时间（仅AP模式）：仅允许 0（永不）/ 600 / 1200 / 1800 秒，其它值被拒绝 |
+| ip_address | string | 否 | 热点静态 IP（仅 AP 模式，点分十进制）。必须与 `netmask` 成对提交，缺省字段保持原值。提交后立即生效（热点重启，客户端需重连；网关与 DHCP 池随新地址变化），USB"跟随热点"模式同步切换 |
+| netmask | string | 否 | 热点子网掩码（仅 AP 模式）。地址对需通过校验——点分十进制、掩码连续且不超过 /24（固定 DHCP 池 100..250 必须落在网段内）、IP 为可用主机地址；非法值返回 400 |
 
 ---
 
@@ -346,15 +372,21 @@ switch (current_comm_type) {
 
 ### POST /network/comm/switch
 
-**用途**: 切换通讯类型
+**用途**: 切换通讯类型（更新 `selected_type` 供 UI 展示，并尝试连接）
 
 **请求**:
 ```json
 {
   "type": "cellular",
-  "timeout_ms": 30000
+  "timeout_ms": 20000
 }
 ```
+
+说明：
+- 建议 `timeout_ms`：WiFi 约 20s（含扫描），HaLow 约 25s（须低于前端 axios 默认 30s），蜂窝/PoE 可更短。
+- WiFi/HaLow 切换前会先扫描再连接；全信道扫描期间 softAP 可能短暂中断（硬件限制）。
+- **仅连接成功**时才会把 `preferred_type` 固定为该类型（进入“指定”）。连接失败/超时只更新 `selected_type`，不改变原先的自动/指定偏好。
+- 超时路径仍可能返回 `success: true`（类型已选中供配置），此时 `preferred_type` 不变。
 
 **响应**:
 ```json
@@ -378,10 +410,12 @@ async function switchCommType(targetType) {
     // 2. 显示加载中
     showLoading("正在切换...");
     
-    // 3. 调用API
+    // 3. 调用API（WiFi ~20s，HaLow ~25s，均低于 axios 30s）
+    const timeout_ms = targetType === 'halow' ? 25000
+                     : targetType === 'wifi'  ? 20000 : 3000;
     const result = await fetch('/api/v1/system/network/comm/switch', {
         method: 'POST',
-        body: JSON.stringify({ type: targetType })
+        body: JSON.stringify({ type: targetType, timeout_ms })
     });
     
     // 4. 处理结果
@@ -400,6 +434,11 @@ async function switchCommType(targetType) {
 ---
 
 ### GET/POST /network/comm/prefer
+
+**用途**: 单独配置通讯选择方式（自动 / 指定），不依赖切换是否连上。
+
+- `preferred_type: "none"` → 自动（按优先级选网）
+- `preferred_type: "wifi"|"halow"|"cellular"|"poe"` → 指定该类型
 
 **GET 响应**:
 ```json

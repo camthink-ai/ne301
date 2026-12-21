@@ -17,6 +17,8 @@
 #include "json_config_mgr.h"
 #include "mm_halow_netif.h"
 #include "sl_net_netif.h"
+#include "netif_manager.h"
+#include "usb_cherry.h"
 #if NETIF_WIFI_HALOW_IS_ENABLE
 #include "mmwlan.h"
 #endif
@@ -73,6 +75,30 @@ static communication_type_t network_comm_type_from_string(const char *str)
     }
 #endif
     return communication_type_from_string(str);
+}
+
+/**
+ * @brief Keep manual preferred_type in sync after a direct sub-page connect.
+ *
+ * Switching types on Web leaves preferred_type unchanged until the target
+ * interface actually connects. If the user is in manual selection mode and
+ * subsequently connects via a per-interface endpoint (WiFi/Cellular/PoE),
+ * update preferred_type so sleep/reboot wakeups follow the newly connected
+ * interface instead of staying pinned on the previous one.
+ */
+static void network_sync_manual_preferred_after_connect(communication_type_t type)
+{
+    if (type == COMM_TYPE_NONE || type >= COMM_TYPE_MAX) {
+        return;
+    }
+    (void)communication_set_selected_type(type);
+    if (communication_get_preferred_type() != COMM_TYPE_NONE ||
+        !communication_get_auto_priority()) {
+        if (communication_get_preferred_type() != type ||
+            communication_get_auto_priority()) {
+            (void)communication_set_preferred_type(type);
+        }
+    }
 }
 
 static const char* get_security_type_string(wireless_security_t security) {
@@ -252,6 +278,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_WIFI);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_WIFI);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_WIFI));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_WIFI));
         // Backward compatible
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_WIFI);
         cJSON_AddItemToArray(available_comm_types, type_obj);
@@ -265,6 +293,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_HALOW);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_HALOW);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_HALOW));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_HALOW));
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_HALOW);
         cJSON_AddItemToArray(available_comm_types, type_obj);
         available_count++;
@@ -277,6 +307,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_CELLULAR);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_CELLULAR);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_CELLULAR));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_CELLULAR));
         // Backward compatible
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_CELLULAR);
         cJSON_AddItemToArray(available_comm_types, type_obj);
@@ -289,6 +321,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
         cJSON_AddBoolToObject(type_obj, "is_selected", selected_type == COMM_TYPE_POE);
         cJSON_AddBoolToObject(type_obj, "is_active", active_type == COMM_TYPE_POE);
         cJSON_AddBoolToObject(type_obj, "is_connected", communication_is_type_connected(COMM_TYPE_POE));
+        cJSON_AddBoolToObject(type_obj, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_POE));
         // Backward compatible
         cJSON_AddBoolToObject(type_obj, "is_current", active_type == COMM_TYPE_POE);
         cJSON_AddItemToArray(available_comm_types, type_obj);
@@ -305,6 +339,8 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
     cJSON_AddBoolToObject(response_json, "is_auto_selection", preferred_type == COMM_TYPE_NONE);
     cJSON_AddStringToObject(response_json, "selection_mode",
                             preferred_type == COMM_TYPE_NONE ? "auto" : "manual");
+    cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                          communication_any_auto_reconnecting());
     
     // 7. Current connection brief info (for status bar, based on active_type)
     cJSON* current_comm_info = cJSON_CreateObject();
@@ -369,6 +405,65 @@ aicam_result_t network_status_handler(http_handler_context_t *ctx) {
 }
 
 /**
+ * @brief POST /api/v1/system/network/reconnect/cancel
+ * Body: { "type": "wifi"|"halow"|"cellular"|"poe" }
+ * Stops background auto-reconnect for that type until the next real link-down
+ * or a user-initiated connect.
+ */
+aicam_result_t network_reconnect_cancel_handler(http_handler_context_t *ctx)
+{
+    cJSON *request_json = NULL;
+    cJSON *type_item;
+    communication_type_t type = COMM_TYPE_NONE;
+    aicam_result_t result;
+    cJSON *response_json;
+    char *json_string;
+
+    if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    if (!web_api_verify_method(ctx, "POST")) {
+        return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST method is allowed");
+    }
+    if (!communication_is_running()) {
+        return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, "Communication service is not running");
+    }
+
+    request_json = cJSON_Parse(ctx->request.body);
+    if (!request_json) {
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Invalid JSON body");
+    }
+    type_item = cJSON_GetObjectItem(request_json, "type");
+    if (!cJSON_IsString(type_item) || type_item->valuestring == NULL) {
+        cJSON_Delete(request_json);
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Missing type");
+    }
+    type = network_comm_type_from_string(type_item->valuestring);
+    cJSON_Delete(request_json);
+    if (type == COMM_TYPE_NONE || type >= COMM_TYPE_MAX) {
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Unknown communication type");
+    }
+
+    result = communication_cancel_auto_reconnect(type);
+    if (result != AICAM_OK) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to cancel auto reconnect");
+    }
+
+    response_json = cJSON_CreateObject();
+    if (!response_json) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to create response");
+    }
+    cJSON_AddBoolToObject(response_json, "success", 1);
+    cJSON_AddStringToObject(response_json, "type", network_comm_type_api_string(type));
+    cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                          communication_type_is_auto_reconnecting(type));
+    json_string = cJSON_Print(response_json);
+    cJSON_Delete(response_json);
+    if (!json_string) {
+        return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to serialize response");
+    }
+    return api_response_success(ctx, json_string, "Auto reconnect cancelled");
+}
+
+/**
  * @brief GET /api/v1/system/network/wifi/sta - WiFi STA (Client) Status
  * 
  * Returns WiFi client connection status and available networks.
@@ -415,6 +510,10 @@ aicam_result_t network_wifi_sta_handler(http_handler_context_t *ctx) {
         cJSON_AddStringToObject(response_json, "ip_address", sta_status.ip_addr);
         cJSON_AddStringToObject(response_json, "mac_address", sta_status.mac_addr);
         cJSON_AddStringToObject(response_json, "state", get_interface_state_string(sta_status.state));
+        /* Background join in progress — UI can show reconnecting / disable
+         * a second connect. Cleared when STA is up or the user takes over. */
+        cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_WIFI));
     } else {
         cJSON_AddBoolToObject(response_json, "connected", AICAM_FALSE);
         cJSON_AddStringToObject(response_json, "ssid", "");
@@ -678,6 +777,15 @@ aicam_result_t network_wifi_ap_handler(http_handler_context_t *ctx) {
         cJSON_AddStringToObject(response_json, "password", network_service_config.password);
         cJSON_AddNumberToObject(response_json, "ap_sleep_time", network_service_config.ap_sleep_time);
     }
+
+    /* Hotspot addressing plan (web-configurable): what the next AP start
+     * applies — the prefill for the address form. ip_address above is the
+     * LIVE interface address. */
+    ip4_addr_t ap_plan_ip, ap_plan_mask;
+    if (nm_wifi_ap_addr_plan(&ap_plan_ip, &ap_plan_mask, NULL) == AICAM_OK) {
+        cJSON_AddStringToObject(response_json, "ap_ip", ip4addr_ntoa(&ap_plan_ip));
+        cJSON_AddStringToObject(response_json, "ap_netmask", ip4addr_ntoa(&ap_plan_mask));
+    }
     
     // Security type from config
     netif_config_t ap_config;
@@ -722,6 +830,7 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     network_service_config_t network_service_config;
     aicam_result_t result = json_config_get_network_service_config(&network_service_config);
     if (result != AICAM_OK) {
+        cJSON_Delete(request_json);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to get network service configuration");
     }
     
@@ -785,7 +894,9 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     
     // Extract AP sleep time (optional, only for AP mode) — fixed choices
     // matching the web UI: never (0) / 10 / 20 / 30 minutes (seconds).
-    uint32_t ap_sleep_time = 0;
+    // Preserve the stored value when the field is omitted (e.g. IP-only edit).
+    uint32_t ap_sleep_time = network_service_config.ap_sleep_time;
+    aicam_bool_t ap_sleep_time_provided = AICAM_FALSE;
     if (strcmp(interface_str, "ap") == 0) {
         cJSON* sleep_time_item = cJSON_GetObjectItem(request_json, "ap_sleep_time");
         if (sleep_time_item && cJSON_IsNumber(sleep_time_item)) {
@@ -796,12 +907,41 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
                 return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
                                           "AP sleep time must be 0 (never), 600, 1200 or 1800 seconds");
             }
+            network_service_config.ap_sleep_time = ap_sleep_time;
+            ap_sleep_time_provided = AICAM_TRUE;
         }
-        network_service_config.ap_sleep_time = ap_sleep_time;
-        //update to web server
-        result = web_server_ap_sleep_timer_update(ap_sleep_time);
-        if (result != AICAM_OK) {
-            return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set AP sleep time");
+    }
+
+    /* Optional hotspot addressing (only AP): dotted-quad ip + netmask, set
+     * together or not at all; absent fields keep their stored values. */
+    aicam_bool_t ap_addr_changed = AICAM_FALSE;
+    if (strcmp(interface_str, "ap") == 0) {
+        cJSON* ip_item = cJSON_GetObjectItem(request_json, "ip_address");
+        cJSON* mask_item = cJSON_GetObjectItem(request_json, "netmask");
+        const char* ap_ip_str = (cJSON_IsString(ip_item) && ip_item->valuestring[0] != '\0')
+                                ? ip_item->valuestring : NULL;
+        const char* ap_mask_str = (cJSON_IsString(mask_item) && mask_item->valuestring[0] != '\0')
+                                  ? mask_item->valuestring : NULL;
+
+        if (ap_ip_str != NULL || ap_mask_str != NULL) {
+            if (ap_ip_str == NULL || ap_mask_str == NULL) {
+                cJSON_Delete(request_json);
+                return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                          "ip_address and netmask must be set together");
+            }
+            if (!nm_wifi_ap_addr_valid(ap_ip_str, ap_mask_str)) {
+                cJSON_Delete(request_json);
+                return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                          "Invalid hotspot ip/netmask (dotted quad, mask /8../24, usable host address)");
+            }
+            if (strcmp(network_service_config.wifi_ap_ip, ap_ip_str) != 0 ||
+                strcmp(network_service_config.wifi_ap_netmask, ap_mask_str) != 0) {
+                ap_addr_changed = AICAM_TRUE;
+                strncpy(network_service_config.wifi_ap_ip, ap_ip_str, sizeof(network_service_config.wifi_ap_ip) - 1);
+                network_service_config.wifi_ap_ip[sizeof(network_service_config.wifi_ap_ip) - 1] = '\0';
+                strncpy(network_service_config.wifi_ap_netmask, ap_mask_str, sizeof(network_service_config.wifi_ap_netmask) - 1);
+                network_service_config.wifi_ap_netmask[sizeof(network_service_config.wifi_ap_netmask) - 1] = '\0';
+            }
         }
     }
 
@@ -846,14 +986,36 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
 
     
     
+    /* Apply the (possibly new) hotspot addressing: sl_net_ap_netif_config
+     * only takes non-zero ip fields, and the CFG_EX bounce path needs the
+     * plan in the wifi_ap_profile. */
+    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
+        ip4_addr_t ap_ip, ap_mask;
+        if (nm_wifi_ap_addr_valid(network_service_config.wifi_ap_ip,
+                                  network_service_config.wifi_ap_netmask)) {
+            (void)ip4addr_aton(network_service_config.wifi_ap_ip, &ap_ip);
+            (void)ip4addr_aton(network_service_config.wifi_ap_netmask, &ap_mask);
+        } else {
+            (void)nm_wifi_ap_addr_plan(&ap_ip, &ap_mask, NULL);
+        }
+        memcpy(config.ip_addr, &ap_ip.addr, sizeof(config.ip_addr));
+        memcpy(config.netmask, &ap_mask.addr, sizeof(config.netmask));
+        memcpy(config.gw, &ap_ip.addr, sizeof(config.gw));
+        config.ip_mode = NETIF_IP_MODE_STATIC;
+    }
+
     // Apply configuration through communication service layer
-    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0 && !ssid_changed && !password_changed) {
+    if (strcmp(if_name, NETIF_NAME_WIFI_AP) == 0 && !ssid_changed && !password_changed && !ap_addr_changed) {
         LOG_SVC_INFO("AP mode and ssid not changed, skip configuration");
     }
     else {
         result = communication_configure_interface(if_name, &config);
         if (result != AICAM_OK) {
+            cJSON_Delete(request_json);
             return api_response_error(ctx, API_BUSINESS_ERROR_NETWORK_TIMEOUT, "Failed to configure WiFi interface");
+        }
+        if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) {
+            network_sync_manual_preferred_after_connect(COMM_TYPE_WIFI);
         }
     }
 
@@ -861,20 +1023,40 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     if (strcmp(interface_str, "ap") == 0) {
         result = json_config_set_network_service_config(&network_service_config);
         if (result != AICAM_OK) {
+            cJSON_Delete(request_json);
             return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set network service configuration");
+        }
+        /* Apply runtime AP sleep timer / wake side-effect only after interface
+         * reconfiguration and NVS persistence have both succeeded. */
+        if (ap_sleep_time_provided) {
+            result = web_server_ap_sleep_timer_update(ap_sleep_time);
+            if (result != AICAM_OK) {
+                cJSON_Delete(request_json);
+                return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to set AP sleep time");
+            }
         }
     }
 
-    
-    cJSON_Delete(request_json);
-    
+    /* Hotspot address changed: the USB follow-AP plan mirrors it — bounce
+     * the ud device so it re-resolves and the host re-leases. Skip when
+     * USB is off or in custom mode (custom IP is independent of AP). */
+    if (strcmp(interface_str, "ap") == 0 && ap_addr_changed == AICAM_TRUE) {
+        usb_config_t usb_cfg;
+        if (json_config_get_usb_config(&usb_cfg) == AICAM_OK &&
+            usb_cfg.follow_ap == AICAM_TRUE) {
+            (void)usb_cherry_device_apply_ip_config();
+        }
+    }
+
     if (result != AICAM_OK) {
+        cJSON_Delete(request_json);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to configure WiFi interface");
     }
     
-    // Create response
+    // Create response (keep request_json alive while reading interface_str/ssid)
     cJSON* response_json = cJSON_CreateObject();
     if (!response_json) {
+        cJSON_Delete(request_json);
         return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Failed to create response");
     }
     
@@ -886,6 +1068,12 @@ aicam_result_t network_wifi_config_handler(http_handler_context_t *ctx) {
     if (strcmp(interface_str, "ap") == 0 && ap_sleep_time > 0) {
         cJSON_AddNumberToObject(response_json, "ap_sleep_time", ap_sleep_time);
     }
+    if (strcmp(interface_str, "ap") == 0) {
+        cJSON_AddStringToObject(response_json, "ip_address", network_service_config.wifi_ap_ip);
+        cJSON_AddStringToObject(response_json, "netmask", network_service_config.wifi_ap_netmask);
+    }
+
+    cJSON_Delete(request_json);
     
     char* json_string = cJSON_Print(response_json);
     cJSON_Delete(response_json);
@@ -1512,6 +1700,8 @@ aicam_result_t network_halow_sta_handler(http_handler_context_t *ctx)
 
     connected = (hw_info.state == NETIF_STATE_UP) ? AICAM_TRUE : AICAM_FALSE;
     cJSON_AddBoolToObject(response_json, "connected", connected);
+    cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                          communication_type_is_auto_reconnecting(COMM_TYPE_HALOW));
 
     ssid_out = hw_info.wireless_cfg.ssid;
     if ((ssid_out == NULL || ssid_out[0] == '\0') && sys_net_ok && sys_net.halow_ssid[0] != '\0') {
@@ -2313,6 +2503,14 @@ aicam_result_t network_halow_ip_handler(http_handler_context_t *ctx)
                     return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
                                               "Static mode requires valid ip_address, netmask and gateway");
                 }
+                if (!nm_ipv4_static_config_valid(sys_net.halow_ip_addr,
+                                                sys_net.halow_netmask,
+                                                sys_net.halow_gateway)) {
+                    cJSON_Delete(request_json);
+                    cJSON_Delete(response_json);
+                    return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                              "Static IP requires contiguous netmask and usable host/gateway");
+                }
                 memcpy(ip, sys_net.halow_ip_addr, sizeof(ip));
                 memcpy(mask, sys_net.halow_netmask, sizeof(mask));
                 memcpy(gw, sys_net.halow_gateway, sizeof(gw));
@@ -2869,10 +3067,18 @@ aicam_result_t network_comm_switch_handler(http_handler_context_t *ctx) {
     if (!communication_is_type_available(target_type)) {
         return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Communication type is not available");
     }
+
+    if (communication_any_auto_reconnecting()) {
+        return api_response_error(ctx, API_BUSINESS_ERROR_DEVICE_BUSY,
+                                  "Auto-reconnect in progress; cancel it before switching type");
+    }
     
-    // Perform synchronous switch (HaLow: scan for saved SSID before attempting UP)
+    /* WiFi/HaLow: scan first so we do not blind-join a stale BSSID (0x10003). */
     communication_switch_result_t switch_result = {0};
     aicam_bool_t scan_before_connect = AICAM_FALSE;
+    if (target_type == COMM_TYPE_WIFI) {
+        scan_before_connect = AICAM_TRUE;
+    }
 #if NETIF_WIFI_HALOW_IS_ENABLE
     if (target_type == COMM_TYPE_HALOW) {
         scan_before_connect = AICAM_TRUE;
@@ -2947,16 +3153,20 @@ aicam_result_t network_comm_prefer_handler(http_handler_context_t *ctx) {
         cJSON* type_item = cJSON_GetObjectItem(request_json, "preferred_type");
         if (type_item && cJSON_IsString(type_item)) {
             const char* type_str = cJSON_GetStringValue(type_item);
-            communication_type_t target = communication_type_from_string(type_str);
+            communication_type_t target = network_comm_type_from_string(type_str);
             communication_set_preferred_type(target);
-            cJSON_AddStringToObject(response_json, "preferred_type", communication_type_to_string(target));
+            cJSON_AddStringToObject(response_json, "preferred_type", network_comm_type_api_string(target));
         }
         
         // Extract auto priority setting
         cJSON* auto_priority_item = cJSON_GetObjectItem(request_json, "auto_priority");
         if (auto_priority_item && cJSON_IsBool(auto_priority_item)) {
             aicam_bool_t auto_priority = cJSON_IsTrue(auto_priority_item) ? AICAM_TRUE : AICAM_FALSE;
-            communication_set_auto_priority(auto_priority);
+            if (!type_item && auto_priority == AICAM_TRUE) {
+                communication_set_preferred_type(COMM_TYPE_NONE);
+            } else if (auto_priority != communication_get_auto_priority()) {
+                communication_set_auto_priority(auto_priority);
+            }
             cJSON_AddBoolToObject(response_json, "auto_priority", auto_priority);
         }
         
@@ -3071,6 +3281,8 @@ aicam_result_t network_cellular_status_handler(http_handler_context_t *ctx) {
                 cJSON_AddItemToObject(response_json, "settings", settings_json);
             }
         }
+        cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_CELLULAR));
     }
     
     char* json_string = cJSON_Print(response_json);
@@ -3272,6 +3484,9 @@ aicam_result_t network_cellular_connect_handler(http_handler_context_t *ctx) {
     }
     
     aicam_result_t result = communication_cellular_connect();
+    if (result == AICAM_OK) {
+        network_sync_manual_preferred_after_connect(COMM_TYPE_CELLULAR);
+    }
     
     cJSON* response_json = cJSON_CreateObject();
     if (!response_json) {
@@ -3569,6 +3784,8 @@ aicam_result_t network_poe_status_handler(http_handler_context_t *ctx) {
             cJSON_AddStringToObject(response_json, "ip_address", info.ip_addr);
             cJSON_AddBoolToObject(response_json, "connected", info.status == COMM_STATUS_CONNECTED);
         }
+        cJSON_AddBoolToObject(response_json, "auto_reconnecting",
+                              communication_type_is_auto_reconnecting(COMM_TYPE_POE));
     }
     
     char* json_string = cJSON_Print(response_json);
@@ -3600,6 +3817,9 @@ aicam_result_t network_poe_connect_handler(http_handler_context_t *ctx) {
     }
     
     aicam_result_t result = communication_poe_connect();
+    if (result == AICAM_OK) {
+        network_sync_manual_preferred_after_connect(COMM_TYPE_POE);
+    }
     
     cJSON* response_json = cJSON_CreateObject();
     if (!response_json) {
@@ -3951,7 +4171,29 @@ aicam_result_t network_poe_config_handler(http_handler_context_t *ctx) {
         }
         
         cJSON_Delete(request_json);
-        
+
+        /* Static mode: reject discontinuous masks and network/broadcast hosts
+         * before persisting (same rules as communication_poe_validate_static_config). */
+        if (poe_cfg.ip_mode == POE_IP_MODE_STATIC) {
+            poe_static_config_t static_cfg;
+            char error_msg[128] = {0};
+
+            memset(&static_cfg, 0, sizeof(static_cfg));
+            memcpy(static_cfg.ip_addr, poe_cfg.ip_addr, sizeof(static_cfg.ip_addr));
+            memcpy(static_cfg.netmask, poe_cfg.netmask, sizeof(static_cfg.netmask));
+            memcpy(static_cfg.gateway, poe_cfg.gateway, sizeof(static_cfg.gateway));
+            memcpy(static_cfg.dns_primary, poe_cfg.dns_primary, sizeof(static_cfg.dns_primary));
+            memcpy(static_cfg.dns_secondary, poe_cfg.dns_secondary, sizeof(static_cfg.dns_secondary));
+            strncpy(static_cfg.hostname, poe_cfg.hostname, sizeof(static_cfg.hostname) - 1);
+
+            if (communication_poe_validate_static_config(&static_cfg, error_msg,
+                                                         sizeof(error_msg)) != AICAM_OK) {
+                cJSON_Delete(response_json);
+                return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                          error_msg[0] ? error_msg : "Invalid static IP configuration");
+            }
+        }
+
         // Save configuration
         aicam_result_t result = json_config_set_poe_config(&poe_cfg);
         if (result != AICAM_OK) {
@@ -4229,6 +4471,13 @@ static const api_route_t network_module_routes[] = {
         .path = API_PATH_PREFIX"/system/network/status",
         .method = "GET",
         .handler = network_status_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    {
+        .path = API_PATH_PREFIX"/system/network/reconnect/cancel",
+        .method = "POST",
+        .handler = network_reconnect_cancel_handler,
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     },

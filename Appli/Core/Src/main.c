@@ -35,7 +35,6 @@
 #include "spi.h"
 #include "tim.h"
 #include "usart.h"
-#include "usb_otg.h"
 #include "venc.h"
 #include "gpio.h"
 #include "npu_cache.h"
@@ -65,6 +64,7 @@ extern int __uncached_bss_end__;
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "system_service.h"
+#include "usb_cherry.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -362,6 +362,14 @@ void StartMainTask(void *argument)
     core_system_init();
     // step_end_time_ms = rtc_get_uptime_ms();
     // step_duration_ms = step_end_time_ms - step_start_time_ms;
+
+    /* USB device (synced from NE302): CDC console for logs comes up on every
+     * boot; the RNDIS NIC is added only on the config-mode path (decided
+     * inside the boot task from the U0 wakeup flag). Placed AFTER
+     * core_system_init so the config manager is up: usb_config.device_enable
+     * =OFF skips USB init entirely (power saving). Runs as a low-priority
+     * background task. */
+    usb_cherry_device_boot_start();
     printf("BOOT: %lu ms\r\n", (unsigned long)rtc_get_uptime_ms());
 
 #if POWER_MODULE_TEST
@@ -431,7 +439,8 @@ void StartMainTask(void *argument)
         }
     }
 
-    if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) __HAL_RCC_CLEAR_RESET_FLAGS();
+    wdg_dump_last_reset_info();
+    __HAL_RCC_CLEAR_RESET_FLAGS();
     
     printf("MAIN: %lu ms\r\n", (unsigned long)rtc_get_uptime_ms());
 
@@ -632,6 +641,10 @@ static void SystemIsolation_Config(void)
     HAL_GPIO_ConfigPinAttributes(GPIOG,GPIO_PIN_12,GPIO_PIN_SEC|GPIO_PIN_NPRIV);
     HAL_GPIO_ConfigPinAttributes(GPIOG,GPIO_PIN_15,GPIO_PIN_SEC|GPIO_PIN_NPRIV);
     HAL_GPIO_ConfigPinAttributes(GPIOH,GPIO_PIN_2,GPIO_PIN_SEC|GPIO_PIN_NPRIV);
+    /* IR-CUT control pin (PE9, IR boards): security attribute only — the
+     * actual GPIO mode is left untouched here (strap sampling owns PE9
+     * first; the misc io device claims it on IR boards). */
+    HAL_GPIO_ConfigPinAttributes(IR_CUT_A_GPIO_Port, IR_CUT_A_Pin, GPIO_PIN_SEC|GPIO_PIN_NPRIV);
 
 /* USER CODE BEGIN RIF_Init 1 */
 

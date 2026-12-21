@@ -175,26 +175,13 @@ typedef struct {
 #define ANSI_STYLE_BLINK     "\033[5m"
 #define ANSI_STYLE_REVERSE   "\033[7m"
 
-/* ==================== Log Level Colors ==================== */
-
-#define LOG_COLOR_ERROR      ANSI_COLOR_BRIGHT_RED
-#define LOG_COLOR_WARN       ANSI_COLOR_BRIGHT_YELLOW
-#define LOG_COLOR_INFO       ANSI_COLOR_BRIGHT_CYAN
-#define LOG_COLOR_DEBUG      ANSI_COLOR_BRIGHT_GREEN
-#define LOG_COLOR_FATAL      ANSI_BG_RED ANSI_COLOR_BRIGHT_WHITE ANSI_STYLE_BOLD
-
-/* ==================== Module Colors ==================== */
-
-#define MODULE_COLOR_DRIVER   ANSI_COLOR_BLUE
-#define MODULE_COLOR_HAL      ANSI_COLOR_MAGENTA
-#define MODULE_COLOR_CORE     ANSI_COLOR_GREEN
-#define MODULE_COLOR_SERVICE  ANSI_COLOR_CYAN
-#define MODULE_COLOR_TASK     ANSI_COLOR_YELLOW
-#define MODULE_COLOR_APP      ANSI_COLOR_WHITE
-
 /* ==================== Enhanced Log Macros with Color Support ==================== */
 
-// Color-enabled logging function
+/* Color for [module]/[level] is applied in log_message(). Macros must NOT
+ * prepend another "[DRIVER] "/"[SERVICE] " — that duplicated the header tag
+ * and left the real header uncolored on UART. */
+
+// Color-enabled logging function (body tint; prefer LOG_OUTPUT for layered macros)
 #define LOG_OUTPUT_COLOR(level, module, color, fmt, ...) \
     log_message(level, module, color fmt ANSI_COLOR_RESET, ##__VA_ARGS__)
 
@@ -202,41 +189,41 @@ typedef struct {
 #define LOG_OUTPUT(level, module, fmt, ...) \
     log_message(level, module, fmt, ##__VA_ARGS__)
 
-// Driver layer logging with colors
-#define LOG_DRV_ERROR(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, DEBUG_MODULE_DRIVER, LOG_COLOR_ERROR MODULE_COLOR_DRIVER "[DRIVER] ", fmt, ##__VA_ARGS__)
-#define LOG_DRV_WARN(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, DEBUG_MODULE_DRIVER, LOG_COLOR_WARN MODULE_COLOR_DRIVER "[DRIVER] ", fmt, ##__VA_ARGS__)
-#define LOG_DRV_INFO(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, DEBUG_MODULE_DRIVER, LOG_COLOR_INFO MODULE_COLOR_DRIVER "[DRIVER] ", fmt, ##__VA_ARGS__)
-#define LOG_DRV_DEBUG(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, DEBUG_MODULE_DRIVER, LOG_COLOR_DEBUG MODULE_COLOR_DRIVER "[DRIVER] ", fmt, ##__VA_ARGS__)
+// Driver layer logging
+#define LOG_DRV_ERROR(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_ERROR, DEBUG_MODULE_DRIVER, fmt, ##__VA_ARGS__)
+#define LOG_DRV_WARN(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_WARN, DEBUG_MODULE_DRIVER, fmt, ##__VA_ARGS__)
+#define LOG_DRV_INFO(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_INFO, DEBUG_MODULE_DRIVER, fmt, ##__VA_ARGS__)
+#define LOG_DRV_DEBUG(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_DEBUG, DEBUG_MODULE_DRIVER, fmt, ##__VA_ARGS__)
 
-// HAL layer logging with colors
-#define LOG_HAL_ERROR(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, DEBUG_MODULE_HAL, LOG_COLOR_ERROR MODULE_COLOR_HAL "[HAL] ", fmt, ##__VA_ARGS__)
-#define LOG_HAL_WARN(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, DEBUG_MODULE_HAL, LOG_COLOR_WARN MODULE_COLOR_HAL "[HAL] ", fmt, ##__VA_ARGS__)
-#define LOG_HAL_INFO(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, DEBUG_MODULE_HAL, LOG_COLOR_INFO MODULE_COLOR_HAL "[HAL] ", fmt, ##__VA_ARGS__)
-#define LOG_HAL_DEBUG(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, DEBUG_MODULE_HAL, LOG_COLOR_DEBUG MODULE_COLOR_HAL "[HAL] ", fmt, ##__VA_ARGS__)
+// HAL layer logging
+#define LOG_HAL_ERROR(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_ERROR, DEBUG_MODULE_HAL, fmt, ##__VA_ARGS__)
+#define LOG_HAL_WARN(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_WARN, DEBUG_MODULE_HAL, fmt, ##__VA_ARGS__)
+#define LOG_HAL_INFO(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_INFO, DEBUG_MODULE_HAL, fmt, ##__VA_ARGS__)
+#define LOG_HAL_DEBUG(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_DEBUG, DEBUG_MODULE_HAL, fmt, ##__VA_ARGS__)
 
-// Core layer logging with colors
-#define LOG_CORE_ERROR(fmt, ...)    LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, DEBUG_MODULE_CORE, LOG_COLOR_ERROR MODULE_COLOR_CORE "[CORE] ", fmt, ##__VA_ARGS__)
-#define LOG_CORE_WARN(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, DEBUG_MODULE_CORE, LOG_COLOR_WARN MODULE_COLOR_CORE "[CORE] ", fmt, ##__VA_ARGS__)
-#define LOG_CORE_INFO(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, DEBUG_MODULE_CORE, LOG_COLOR_INFO MODULE_COLOR_CORE "[CORE] ", fmt, ##__VA_ARGS__)
-#define LOG_CORE_DEBUG(fmt, ...)    LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, DEBUG_MODULE_CORE, LOG_COLOR_DEBUG MODULE_COLOR_CORE "[CORE] ", fmt, ##__VA_ARGS__)
+// Core layer logging
+#define LOG_CORE_ERROR(fmt, ...)    LOG_OUTPUT(LOG_LEVEL_ERROR, DEBUG_MODULE_CORE, fmt, ##__VA_ARGS__)
+#define LOG_CORE_WARN(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_WARN, DEBUG_MODULE_CORE, fmt, ##__VA_ARGS__)
+#define LOG_CORE_INFO(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_INFO, DEBUG_MODULE_CORE, fmt, ##__VA_ARGS__)
+#define LOG_CORE_DEBUG(fmt, ...)    LOG_OUTPUT(LOG_LEVEL_DEBUG, DEBUG_MODULE_CORE, fmt, ##__VA_ARGS__)
 
-// Service layer logging with colors
-#define LOG_SVC_ERROR(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, DEBUG_MODULE_SERVICE, LOG_COLOR_ERROR MODULE_COLOR_SERVICE "[SERVICE] ", fmt, ##__VA_ARGS__)
-#define LOG_SVC_WARN(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, DEBUG_MODULE_SERVICE, LOG_COLOR_WARN MODULE_COLOR_SERVICE "[SERVICE] ", fmt, ##__VA_ARGS__)
-#define LOG_SVC_INFO(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, DEBUG_MODULE_SERVICE, LOG_COLOR_INFO MODULE_COLOR_SERVICE "[SERVICE] ", fmt, ##__VA_ARGS__)
-#define LOG_SVC_DEBUG(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, DEBUG_MODULE_SERVICE, LOG_COLOR_DEBUG MODULE_COLOR_SERVICE "[SERVICE] ", fmt, ##__VA_ARGS__)
+// Service layer logging
+#define LOG_SVC_ERROR(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_ERROR, DEBUG_MODULE_SERVICE, fmt, ##__VA_ARGS__)
+#define LOG_SVC_WARN(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_WARN, DEBUG_MODULE_SERVICE, fmt, ##__VA_ARGS__)
+#define LOG_SVC_INFO(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_INFO, DEBUG_MODULE_SERVICE, fmt, ##__VA_ARGS__)
+#define LOG_SVC_DEBUG(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_DEBUG, DEBUG_MODULE_SERVICE, fmt, ##__VA_ARGS__)
 
-// Task layer logging with colors
-#define LOG_TASK_ERROR(fmt, ...)    LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, DEBUG_MODULE_TASK, LOG_COLOR_ERROR MODULE_COLOR_TASK "[TASK] ", fmt, ##__VA_ARGS__)
-#define LOG_TASK_WARN(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, DEBUG_MODULE_TASK, LOG_COLOR_WARN MODULE_COLOR_TASK "[TASK] ", fmt, ##__VA_ARGS__)
-#define LOG_TASK_INFO(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, DEBUG_MODULE_TASK, LOG_COLOR_INFO MODULE_COLOR_TASK "[TASK] ", fmt, ##__VA_ARGS__)
-#define LOG_TASK_DEBUG(fmt, ...)    LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, DEBUG_MODULE_TASK, LOG_COLOR_DEBUG MODULE_COLOR_TASK "[TASK] ", fmt, ##__VA_ARGS__)
+// Task layer logging
+#define LOG_TASK_ERROR(fmt, ...)    LOG_OUTPUT(LOG_LEVEL_ERROR, DEBUG_MODULE_TASK, fmt, ##__VA_ARGS__)
+#define LOG_TASK_WARN(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_WARN, DEBUG_MODULE_TASK, fmt, ##__VA_ARGS__)
+#define LOG_TASK_INFO(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_INFO, DEBUG_MODULE_TASK, fmt, ##__VA_ARGS__)
+#define LOG_TASK_DEBUG(fmt, ...)    LOG_OUTPUT(LOG_LEVEL_DEBUG, DEBUG_MODULE_TASK, fmt, ##__VA_ARGS__)
 
-// Application layer logging with colors
-#define LOG_APP_ERROR(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, DEBUG_MODULE_APP, LOG_COLOR_ERROR MODULE_COLOR_APP "[APP] ", fmt, ##__VA_ARGS__)
-#define LOG_APP_WARN(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, DEBUG_MODULE_APP, LOG_COLOR_WARN MODULE_COLOR_APP "[APP] ", fmt, ##__VA_ARGS__)
-#define LOG_APP_INFO(fmt, ...)      LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, DEBUG_MODULE_APP, LOG_COLOR_INFO MODULE_COLOR_APP "[APP] ", fmt, ##__VA_ARGS__)
-#define LOG_APP_DEBUG(fmt, ...)     LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, DEBUG_MODULE_APP, LOG_COLOR_DEBUG MODULE_COLOR_APP "[APP] ", fmt, ##__VA_ARGS__)
+// Application layer logging
+#define LOG_APP_ERROR(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_ERROR, DEBUG_MODULE_APP, fmt, ##__VA_ARGS__)
+#define LOG_APP_WARN(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_WARN, DEBUG_MODULE_APP, fmt, ##__VA_ARGS__)
+#define LOG_APP_INFO(fmt, ...)      LOG_OUTPUT(LOG_LEVEL_INFO, DEBUG_MODULE_APP, fmt, ##__VA_ARGS__)
+#define LOG_APP_DEBUG(fmt, ...)     LOG_OUTPUT(LOG_LEVEL_DEBUG, DEBUG_MODULE_APP, fmt, ##__VA_ARGS__)
 
 // Backward compatibility macros
 #define LOG_DRV_FATAL(fmt, ...)     LOG_DRV_ERROR(fmt, ##__VA_ARGS__)
@@ -255,11 +242,11 @@ typedef struct {
 // Simple logging without module prefix
 #define LOG_SIMPLE(fmt, ...)        LOG_OUTPUT(LOG_LEVEL_SIMPLE, "SIMPLE", fmt, ##__VA_ARGS__)
 
-// Generic logging macros with colors
-#define LOG_ERROR(fmt, ...)         LOG_OUTPUT_COLOR(LOG_LEVEL_ERROR, "SYSTEM", LOG_COLOR_ERROR "[SYSTEM] ", fmt, ##__VA_ARGS__)
-#define LOG_WARN(fmt, ...)          LOG_OUTPUT_COLOR(LOG_LEVEL_WARN, "SYSTEM", LOG_COLOR_WARN "[SYSTEM] ", fmt, ##__VA_ARGS__)
-#define LOG_INFO(fmt, ...)          LOG_OUTPUT_COLOR(LOG_LEVEL_INFO, "SYSTEM", LOG_COLOR_INFO "[SYSTEM] ", fmt, ##__VA_ARGS__)
-#define LOG_DEBUG(fmt, ...)         LOG_OUTPUT_COLOR(LOG_LEVEL_DEBUG, "SYSTEM", LOG_COLOR_DEBUG "[SYSTEM] ", fmt, ##__VA_ARGS__)
+// Generic logging macros (header color comes from log_message)
+#define LOG_ERROR(fmt, ...)         LOG_OUTPUT(LOG_LEVEL_ERROR, "SYSTEM", fmt, ##__VA_ARGS__)
+#define LOG_WARN(fmt, ...)          LOG_OUTPUT(LOG_LEVEL_WARN, "SYSTEM", fmt, ##__VA_ARGS__)
+#define LOG_INFO(fmt, ...)          LOG_OUTPUT(LOG_LEVEL_INFO, "SYSTEM", fmt, ##__VA_ARGS__)
+#define LOG_DEBUG(fmt, ...)         LOG_OUTPUT(LOG_LEVEL_DEBUG, "SYSTEM", fmt, ##__VA_ARGS__)
 
 /* ==================== Convenient Color Logging Macros ==================== */
 

@@ -11,6 +11,7 @@
 #include "aicam_error.h"
 #include "cmsis_os2.h"
 #include "web_assets.h"
+#include "usbh_uvc_test.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +30,11 @@
 #include "api_file_module.h"
 #include "web_recovery.h"
 #include "netif_manager.h"
+#include "sl_net_netif.h"
 
 #define WEB_SERVER_STACK_SIZE (1024 * 32)
-#define WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE (1024 * 8)
+#define WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE (1024 * 12)
+#define WEB_SERVER_AP_WAKE_MAX_RETRIES 3U
 
  /* ==================== Web Debug Logging (see WEB_DEBUG in web_config.h) ==================== */
  #if WEB_DEBUG
@@ -44,12 +47,13 @@
  static uint8_t web_server_stack[WEB_SERVER_STACK_SIZE] ALIGN_32 IN_PSRAM;
  static uint8_t web_server_ap_sleep_timer_stack[WEB_SERVER_AP_SLEEP_TIMER_STACK_SIZE] ALIGN_32 IN_PSRAM;
  static web_server_t g_web_server = {0};
+ static osSemaphoreId_t s_ap_timer_wake_sem = NULL;
 
 
  
  /* ==================== Internal Function Declarations ==================== */
  
- static void web_server_event_handler(struct mg_connection *c, int ev, void *ev_data);
+static void web_server_event_handler(struct mg_connection *c, int ev, void *ev_data);
  static aicam_result_t web_server_handle_request(struct mg_connection *c, struct mg_http_message *hm);
  static aicam_result_t web_server_handle_api_request(http_handler_context_t* ctx);
  static aicam_result_t web_server_handle_static_request(http_handler_context_t* ctx);
@@ -79,27 +83,28 @@
 static void web_server_task_function(void* argument)
 {
     (void)argument;
-    /* Build listening address */
-    char listen_addr[64];
-    #if IS_HTTPS
-    g_web_server.config.port = HTTPS_PORT;
-    snprintf(listen_addr, sizeof(listen_addr), "https://0.0.0.0:%d", g_web_server.config.port);
-    #else
-    snprintf(listen_addr, sizeof(listen_addr), "http://0.0.0.0:%d", g_web_server.config.port);
-    #endif
-    
-    /* Create listening connection */
-    g_web_server.listener = mg_http_listen(&g_web_server.mgr, listen_addr, web_server_event_handler, &g_web_server);
-    if (!g_web_server.listener) {
-        LOG_SVC_ERROR("[WEB_SERVER] Failed to create listening connection");
-        return;
-    }
-
-    g_web_server.running = AICAM_TRUE;
     while (g_web_server.running)
     {
         mg_mgr_poll(&g_web_server.mgr, 10);
     }
+    /* Brief drain pass (<= 50 ms) so an in-flight response such as
+     * POST /api/v1/system/sleep flushes to the peer before closing sockets. */
+    for (int i = 0; i < 5; i++) {
+        aicam_bool_t pending = AICAM_FALSE;
+        for (struct mg_connection *c = g_web_server.mgr.conns; c != NULL; c = c->next) {
+            if (!c->is_listening && c->send.len > 0) {
+                pending = AICAM_TRUE;
+                break;
+            }
+        }
+        if (!pending) break;
+        mg_mgr_poll(&g_web_server.mgr, 10);
+    }
+    for (struct mg_connection *c = g_web_server.mgr.conns; c != NULL; c = c->next) {
+        c->is_closing = 1;
+    }
+    mg_mgr_poll(&g_web_server.mgr, 0);
+    g_web_server.listener = NULL;
 }
 
 static void web_server_ap_sleep_timer_task_function(void* argument)
@@ -109,7 +114,11 @@ static void web_server_ap_sleep_timer_task_function(void* argument)
     {
         web_server_ap_sleep_timer_check();
         ota_check_timeout(); // check if the OTA upload is timed out
-        osDelay(1000); // 1 second delay
+        if (s_ap_timer_wake_sem != NULL) {
+            (void)osSemaphoreAcquire(s_ap_timer_wake_sem, 1000);
+        } else {
+            osDelay(1000); // 1 second delay
+        }
     }
 }
 
@@ -247,29 +256,62 @@ static void web_conn_forget(struct mg_connection *c)
      }
 
     /* Initialize AP sleep timer from configuration */
-    network_service_config_t *config = NULL;
-    
-    // Dynamically allocate configuration structure
-    aicam_result_t result = json_config_get_network_service_config(config);
-    if (result == AICAM_OK) {
+    network_service_config_t *config = (network_service_config_t *)buffer_calloc(1, sizeof(network_service_config_t));
+    if (config != NULL && json_config_get_network_service_config(config) == AICAM_OK) {
         web_server_ap_sleep_timer_init(config->ap_sleep_time);
-        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with %u seconds timeout", 
+        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with %u seconds timeout",
                      config->ap_sleep_time);
     } else {
-        /* Use default timeout if config is not available */
-        web_server_ap_sleep_timer_init(600); // 10 minutes default
-        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with default 600 seconds timeout");
+        /* Fallback matches json_config_mgr default: 0 = never auto-sleep AP */
+        web_server_ap_sleep_timer_init(0);
+        LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with default 0 seconds timeout (no sleep)");
     }
+    if (config != NULL) {
+        buffer_free(config);
+    }
+
+    /* Build listening address and bind before spawning worker threads so a
+     * listen failure is reported synchronously to the caller instead of
+     * leaving the service in a half-started state. */
+    char listen_addr[64];
+    #if IS_HTTPS
+    g_web_server.config.port = HTTPS_PORT;
+    snprintf(listen_addr, sizeof(listen_addr), "https://0.0.0.0:%d", g_web_server.config.port);
+    #else
+    snprintf(listen_addr, sizeof(listen_addr), "http://0.0.0.0:%d", g_web_server.config.port);
+    #endif
+
+    g_web_server.listener = mg_http_listen(&g_web_server.mgr, listen_addr, web_server_event_handler, &g_web_server);
+    if (!g_web_server.listener) {
+        LOG_SVC_ERROR("[WEB_SERVER] Failed to create listening connection");
+        return AICAM_ERROR_SERVICE_INIT;
+    }
+
+    if (s_ap_timer_wake_sem == NULL) {
+        s_ap_timer_wake_sem = osSemaphoreNew(1, 0, NULL);
+    } else {
+        /* Drain any stale wake token left by a prior http_server_stop(). */
+        while (osSemaphoreAcquire(s_ap_timer_wake_sem, 0) == osOK) {}
+    }
+
+    /* Mark running before spawning worker threads so web_server_ap_sleep_timer
+     * cannot observe running == FALSE and exit immediately. */
+    g_web_server.running = AICAM_TRUE;
 
     LOG_SVC_INFO("[WEB_SERVER] Starting web server task...\r\n");
     g_web_server.server_thread = osThreadNew(web_server_task_function, NULL, &web_server_task_attributes);
     if (!g_web_server.server_thread) {
+        g_web_server.running = AICAM_FALSE;
+        g_web_server.listener->is_closing = 1;
+        mg_mgr_poll(&g_web_server.mgr, 0);
+        g_web_server.listener = NULL;
         return AICAM_ERROR_SERVICE_INIT;
     }
 
     LOG_SVC_INFO("[WEB_SERVER] Starting AP timer task...\r\n");
     g_web_server.ap_sleep_timer_thread = osThreadNew(web_server_ap_sleep_timer_task_function, NULL, &web_server_ap_sleep_timer_task_attributes);
     if (!g_web_server.ap_sleep_timer_thread) {
+        (void)http_server_stop();
         return AICAM_ERROR_SERVICE_INIT;
     }
 
@@ -297,7 +339,51 @@ static void web_conn_forget(struct mg_connection *c)
      }
  
      g_web_server.running = AICAM_FALSE;
- 
+     if (s_ap_timer_wake_sem != NULL) {
+         osSemaphoreRelease(s_ap_timer_wake_sem);
+     }
+
+     /* Wait cooperatively for both threads to finish mg_mgr_poll() and close
+      * sockets before returning (e.g. before sleep tears down netifs). */
+     osThreadId_t self = osThreadGetId();
+     osThreadId_t srv = g_web_server.server_thread;
+     osThreadId_t tmr = g_web_server.ap_sleep_timer_thread;
+     g_web_server.server_thread = NULL;
+     g_web_server.ap_sleep_timer_thread = NULL;
+
+     if (srv != NULL && srv != self) {
+         uint32_t t0 = osKernelGetTickCount();
+         aicam_bool_t exited = AICAM_FALSE;
+         while ((osKernelGetTickCount() - t0) < 1500U) {
+             osThreadState_t st = osThreadGetState(srv);
+             if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                 exited = AICAM_TRUE;
+                 break;
+             }
+             osDelay(10);
+         }
+         if (!exited) {
+             LOG_SVC_ERROR("[WEB_SERVER] web_server thread did not exit within 1500ms, force-terminating");
+         }
+         osThreadTerminate(srv);
+     }
+
+     if (tmr != NULL && tmr != self) {
+         uint32_t t0 = osKernelGetTickCount();
+         aicam_bool_t exited = AICAM_FALSE;
+         while ((osKernelGetTickCount() - t0) < 5000U) {
+             osThreadState_t st = osThreadGetState(tmr);
+             if (st == osThreadTerminated || st == osThreadInactive || st == osThreadError) {
+                 exited = AICAM_TRUE;
+                 break;
+             }
+             osDelay(10);
+         }
+         if (!exited) {
+             LOG_SVC_WARN("[WEB_SERVER] ap_sleep_timer thread did not exit within 5000ms, force-terminating");
+         }
+         osThreadTerminate(tmr);
+     }
  
      return AICAM_OK;
  }
@@ -465,6 +551,123 @@ aicam_result_t api_response_error_data(http_handler_context_t* ctx,
 }
 
 
+/* ==================== UVC live preview (test endpoints) ====================
+ * /uvc.jpg  - latest frame snapshot
+ * /uvc.mjpg - multipart/x-mixed-replace MJPEG stream (browser <img>/tab).
+ * Frames come from usbh_uvc_test.c's lock-free latest-frame store; sending
+ * is driven by MG_EV_POLL (10ms cadence, frame-rate limited by seq). */
+
+#define UVC_STRM_MAX 2
+/* Preview throttle, runtime-tunable via web_server_uvc_preview_set_fps().
+ * Default 0 = send every new frame (parsing is IRQ-based since the field
+ * round that added the throttle; send load is bounded by back-pressure). */
+static uint32_t s_uvc_strm_interval_ms = 0;
+static struct mg_connection *s_uvc_strm[UVC_STRM_MAX];
+static uint32_t s_uvc_strm_seq[UVC_STRM_MAX];
+static uint32_t s_uvc_strm_last_ms[UVC_STRM_MAX];
+
+/* preview send statistics */
+static uint32_t s_uvc_sent_frames, s_uvc_sent_bytes, s_uvc_sent_fps;
+static uint32_t s_uvc_sent_window_cnt, s_uvc_sent_window_tick;
+static uint32_t s_uvc_bp_skips;
+
+void web_server_uvc_preview_set_fps(uint32_t fps)
+{
+    s_uvc_strm_interval_ms = (fps == 0) ? 0 : (1000u / fps);
+}
+
+void web_server_uvc_preview_get_stats(uvc_preview_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->interval_ms = s_uvc_strm_interval_ms;
+    out->sent_frames = s_uvc_sent_frames;
+    out->sent_bytes = s_uvc_sent_bytes;
+    out->sent_fps = s_uvc_sent_fps;
+    out->bp_skips = s_uvc_bp_skips;
+    out->clients = 0;
+    for (int i = 0; i < UVC_STRM_MAX; i++) {
+        if (s_uvc_strm[i] != NULL) {
+            out->clients++;
+        }
+    }
+}
+
+/* Frames are sent DIRECTLY from the zero-copy preview store (no snapshot
+ * copy). KNOWN THEORETICAL HAZARD, accepted deliberately: the store is a
+ * 3-slot rotation assembled by the USB IRQ, so a reader stalled >3 frame
+ * periods (~100ms @30fps) by higher-priority work (tcpip@5, wifi@7, USB2@4)
+ * mid-send could see a slot mid-overwrite -> one torn frame. Since the
+ * host IRQ priority fix (miss:0 under full load, see PORTING.md) such
+ * stalls have not reproduced; a snapshot copy here would eliminate the
+ * window at ~2% CPU (300KB x 10fps) — restore uvc_http_snap() from git
+ * history if torn frames ever reappear. */
+
+static void uvc_strm_del(struct mg_connection *c)
+{
+    for (int i = 0; i < UVC_STRM_MAX; i++) {
+        if (s_uvc_strm[i] == c) {
+            s_uvc_strm[i] = NULL;
+            usbh_uvc_preview_release();
+        }
+    }
+}
+
+static void uvc_strm_poll(struct mg_connection *c)
+{
+    for (int i = 0; i < UVC_STRM_MAX; i++) {
+        if (s_uvc_strm[i] != c) {
+            continue;
+        }
+
+        /* keep the idle reaper away: streams never produce another HTTP_MSG */
+        web_conn_touch(c, osKernelGetTickCount());
+
+        {
+            uint32_t now2 = osKernelGetTickCount();
+            if ((now2 - s_uvc_sent_window_tick) >= 1000) {
+                s_uvc_sent_fps = s_uvc_sent_window_cnt;
+                s_uvc_sent_window_cnt = 0;
+                s_uvc_sent_window_tick = now2;
+            }
+        }
+
+        /* client back-pressure: if the socket cannot drain what was already
+         * queued (Wi-Fi laptop, slow browser), drop preview frames instead
+         * of letting the Realtime web task spin on futile TCP retries —
+         * that starves the uvc_rx worker and wrecks the stream */
+        if (c->send.len > 128 * 1024) {
+            s_uvc_bp_skips++;
+            return;
+        }
+
+        uint32_t now = osKernelGetTickCount();
+        if (s_uvc_strm_interval_ms != 0 &&
+            (now - s_uvc_strm_last_ms[i]) < s_uvc_strm_interval_ms) {
+            return;
+        }
+
+        const uint8_t *p;
+        uint32_t len;
+        uint16_t w, h;
+        uint32_t seq = usbh_uvc_preview_get(&p, &len, &w, &h);
+
+        if (seq != 0 && seq != s_uvc_strm_seq[i] && len > 0) {
+            s_uvc_strm_seq[i] = seq;
+            s_uvc_strm_last_ms[i] = now;
+            s_uvc_sent_frames++;
+            s_uvc_sent_bytes += len;
+            s_uvc_sent_window_cnt++;
+            mg_printf(c, "--uvcb\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n",
+                      (unsigned long)len);
+            mg_send(c, p, len);
+            mg_printf(c, "\r\n");
+        }
+        return;
+    }
+}
+
 /* Keep-alive idle reaper helpers live above http_server_init */
  static void web_server_event_handler(struct mg_connection *c, int ev, void *ev_data)
  {
@@ -561,6 +764,7 @@ aicam_result_t api_response_error_data(http_handler_context_t* ctx,
     } else if (ev == MG_EV_CLOSE) {
         WEB_LOG("[CONN] close  id=%lu", (unsigned long) c->id);
         web_conn_forget(c);
+        uvc_strm_del(c);
     } else if (ev == MG_EV_POLL && !c->is_listening) {
         uint32_t now = osKernelGetTickCount();
         for (int i = 0; i < WEB_CONN_TRACK_MAX; i++) {
@@ -572,6 +776,7 @@ aicam_result_t api_response_error_data(http_handler_context_t* ctx,
                 break;
             }
         }
+        uvc_strm_poll(c);
     }
 
     if (ev == MG_EV_HTTP_MSG) {
@@ -583,15 +788,48 @@ aicam_result_t api_response_error_data(http_handler_context_t* ctx,
 
  }
  
+/**
+ * Frontend status polls must not keep the low-power 90 s web-idle sleep
+ * timer alive. Only interactive traffic (config writes, connect/scan, page
+ * assets that are not listed here, uploads) should reset last_request_time.
+ */
+static aicam_bool_t web_uri_is_idle_exempt(const char *method, const char *uri)
+{
+    if (!method || !uri) {
+        return AICAM_FALSE;
+    }
+    /* CORS preflight is not user activity. */
+    if (strcmp(method, "OPTIONS") == 0) {
+        return AICAM_TRUE;
+    }
+    /* Polls are GET-only today; POST/PUT always count as activity. */
+    if (strcmp(method, "GET") != 0) {
+        return AICAM_FALSE;
+    }
+
+    /* Only paths the web UI actually polls on a timer. */
+    static const char *const exempt[] = {
+        "/api/v1/system/network/status",          /* communication page 5s */
+        "/api/v1/system/network/wifi/sta",        /* wifi auto-reconnect 5s */
+        "/api/v1/system/network/halow/sta",       /* halow auto-reconnect 5s */
+        "/api/v1/system/network/cellular/status", /* cellular auto-reconnect 5s */
+        "/api/v1/system/network/poe/status",      /* poe auto-reconnect 5s */
+        "/api/v1/device/day-night/status",        /* light-sensor readout 2s */
+    };
+    for (size_t i = 0; i < sizeof(exempt) / sizeof(exempt[0]); i++) {
+        if (strcmp(uri, exempt[i]) == 0) {
+            return AICAM_TRUE;
+        }
+    }
+    return AICAM_FALSE;
+}
+
 static aicam_result_t web_server_handle_request(struct mg_connection *c, struct mg_http_message *hm)
 {
     /* Update statistics */
     g_web_server.stats.total_requests++;
     g_web_server.stats.bytes_received += hm->message.len;
-    
-    /* Reset AP sleep timer on each request */
-    web_server_ap_sleep_timer_reset();
- 
+
      /* Create handler context */
      http_handler_context_t ctx = {0};
      ctx.conn = c;
@@ -606,6 +844,11 @@ static aicam_result_t web_server_handle_request(struct mg_connection *c, struct 
         api_response_error(&ctx, API_ERROR_INVALID_REQUEST, "Failed to parse request");
         http_send_response(&ctx);   /* send the error, don't leave the client hanging until timeout */
         return result;
+    }
+
+    /* Idle-exempt GETs (status polls) skip the 90 s / AP sleep activity stamp. */
+    if (!web_uri_is_idle_exempt(ctx.request.method, ctx.request.uri)) {
+        web_server_ap_sleep_timer_reset();
     }
 
     /* Handle CORS preflight OPTIONS request */
@@ -623,6 +866,49 @@ static aicam_result_t web_server_handle_request(struct mg_connection *c, struct 
     }
 
     WEB_LOG("[REQ] %s %s from %s", ctx.request.method, ctx.request.uri, ctx.request.client_ip);
+
+    /* UVC live preview test endpoints (no auth; LAN test feature) */
+    if (strcmp(ctx.request.method, "GET") == 0 && strcmp(ctx.request.uri, "/uvc.jpg") == 0) {
+        /* publishing is watcher-gated: become a watcher and let one frame
+         * period pass so the snapshot is fresh even with no stream open */
+        usbh_uvc_preview_acquire();
+        osDelay(60);
+        const uint8_t *p;
+        uint32_t len;
+        uint16_t w, h;
+        uint32_t seq = usbh_uvc_preview_get(&p, &len, &w, &h);
+        usbh_uvc_preview_release();
+        if (seq == 0 || len == 0) {
+            mg_http_reply(c, 503, "Content-Type: text/plain\r\n",
+                          "uvc preview: no frame yet (usb host uvc open/start first)\r\n");
+        } else {
+            mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\nCache-Control: no-cache\r\n\r\n",
+                      (unsigned long)len);
+            mg_send(c, p, len);
+        }
+        c->is_draining = 1;
+        return AICAM_OK;
+    }
+    if (strcmp(ctx.request.method, "GET") == 0 && strcmp(ctx.request.uri, "/uvc.mjpg") == 0) {
+        int slot = -1;
+        for (int i = 0; i < UVC_STRM_MAX; i++) {
+            if (s_uvc_strm[i] == NULL) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            mg_http_reply(c, 503, "Content-Type: text/plain\r\n", "uvc preview: too many stream clients\r\n");
+            c->is_draining = 1;
+            return AICAM_OK;
+        }
+        s_uvc_strm[slot] = c;
+        s_uvc_strm_seq[slot] = 0;
+        s_uvc_strm_last_ms[slot] = 0;
+        usbh_uvc_preview_acquire();
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=uvcb\r\nCache-Control: no-store\r\nPragma: no-cache\r\n\r\n");
+        return AICAM_OK;
+    }
 
     /* Validate request */
     result = web_server_validate_request(&ctx);
@@ -918,16 +1204,65 @@ aicam_result_t http_send_response(http_handler_context_t* ctx) {
  
  /* ==================== Static Resource Management ==================== */
 
+/* Cache policy per asset: hashed build artifacts (js/css/img) are immutable
+ * for their URL lifetime -> 24h fresh. HTML entry documents reference those
+ * hashed artifacts; caching one for 24h pins the browser to the PREVIOUS
+ * firmware's bundle after a web OTA (observed in the field as "the new UI
+ * never shows up"). HTML gets `no-cache` instead: always revalidated, and
+ * the ETag logic turns unchanged documents into a cheap 304. */
+static const char *asset_cache_control(const char *path)
+{
+    return (path != NULL && strstr(path, ".html") != NULL)
+               ? "no-cache" : "max-age=86400, public";
+}
+
+/* SPA client routes have no file extension (`/login`, `/settings/...`).
+ * Paths whose final segment has an extension are real static URLs — missing
+ * ones must 404, never return index.html (browsers reject module scripts
+ * served as text/html). */
+static aicam_bool_t static_path_should_spa_fallback(const char *path)
+{
+    const char *p;
+    const char *slash;
+    const char *base;
+    const char *dot;
+
+    if (path == NULL || path[0] == '\0' || strcmp(path, "/") == 0) {
+        return AICAM_TRUE;
+    }
+    p = (path[0] == '/') ? path + 1 : path;
+    slash = strrchr(p, '/');
+    base = slash ? slash + 1 : p;
+    dot = strrchr(base, '.');
+    if (dot != NULL && dot != base && dot[1] != '\0') {
+        return AICAM_FALSE;
+    }
+    return AICAM_TRUE;
+}
+
 static aicam_result_t web_server_handle_static_request(http_handler_context_t* ctx)
 {
     char decoded_uri[256];
     const web_asset_t* asset = NULL;
     const char* path_to_find;
 
-    // Recovery mode: the normal web assets are missing, so serve the built-in
-    // recovery page for any path. The page uploads a web firmware package to
-    // the OTA endpoint to restore the full UI.
+    // URL Decode the request URI
+    mg_url_decode(ctx->msg->uri.buf, ctx->msg->uri.len, decoded_uri, sizeof(decoded_uri), 0);
+
+    // Recovery mode: serve the built-in recovery page for navigations only.
+    // Never return HTML for `.js`/`.css`/… — a cached SPA shell would then
+    // fail module load with a MIME-type error and show a blank page.
     if (web_recovery_is_active()) {
+        if (!static_path_should_spa_fallback(decoded_uri)) {
+            mg_http_reply(ctx->conn, 404,
+                          "Content-Type: text/plain\r\n"
+                          "Cache-Control: no-store\r\n"
+                          "Connection: close\r\n"
+                          "Access-Control-Allow-Origin: *\r\n",
+                          "Not Found\n");
+            ctx->conn->is_draining = 1;
+            return AICAM_OK;
+        }
         const char* html = web_recovery_get_html();
         size_t html_size = web_recovery_get_html_size();
         mg_printf(ctx->conn,
@@ -944,9 +1279,6 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
         return AICAM_OK;
     }
 
-    // URL Decode the request URI
-    mg_url_decode(ctx->msg->uri.buf, ctx->msg->uri.len, decoded_uri, sizeof(decoded_uri), 0);
-
     // If the root is requested, serve "index.html"
     if (strcmp(decoded_uri, "/") == 0) {
         path_to_find = "index.html";
@@ -957,6 +1289,9 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
     LOG_SVC_INFO("[STATIC] Serving static file: %s\r\n", path_to_find);
 
     asset = web_asset_find(path_to_find);
+    if (asset == NULL && static_path_should_spa_fallback(path_to_find)) {
+        asset = web_asset_find("index.html");
+    }
 
     if (asset != NULL) {
         /* ETag = content CRC32, computed once per asset. Chrome re-fetches
@@ -1000,10 +1335,10 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
             WEB_LOG("[RSP] %s -> 304 not modified", path_to_find);
             mg_printf(ctx->conn, "HTTP/1.1 304 Not Modified\r\n"
                                  "ETag: %s\r\n"
-                                 "Cache-Control: max-age=86400, public\r\n"
+                                 "Cache-Control: %s\r\n"
                                  "Connection: close\r\n"
                                  "\r\n",
-                      etag_hdr);
+                      etag_hdr, asset_cache_control(path_to_find));
             ctx->conn->is_draining = 1;
             return AICAM_OK;
         }
@@ -1012,7 +1347,7 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
                              "Content-Type: %s\r\n"
                              "Content-Length: %d\r\n"
                              "ETag: %s\r\n"
-                             "Cache-Control: max-age=86400, public\r\n"
+                             "Cache-Control: %s\r\n"
                              "Connection: close\r\n"
                              "Access-Control-Allow-Origin: *\r\n"
                              "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
@@ -1022,6 +1357,7 @@ static aicam_result_t web_server_handle_static_request(http_handler_context_t* c
                   asset->mime_type,
                   (int)asset->size,
                   etag_hdr,
+                  asset_cache_control(path_to_find),
                   asset->is_compressed ? "Content-Encoding: gzip\r\n" : "");
 
         mg_send(ctx->conn, (uint8_t*)asset->data, asset->size);
@@ -1197,6 +1533,7 @@ aicam_result_t web_server_ap_sleep_timer_init(uint32_t sleep_timeout)
     g_web_server.ap_sleep_timeout = sleep_timeout;
     g_web_server.last_request_time = get_relative_timestamp();
     g_web_server.ap_sleep_enabled = AICAM_TRUE;
+    g_web_server.ap_wake_retries = 0;
     
     LOG_SVC_INFO("[WEB_SERVER] AP sleep timer initialized with timeout: %u seconds\n", sleep_timeout);
     return AICAM_OK;
@@ -1211,9 +1548,25 @@ aicam_result_t web_server_ap_sleep_timer_reset(void)
     /* Unconditional: last_request_time is THE web-activity timestamp. It
      * feeds both the AP sleep countdown and the low-power 90 s web-idle
      * sleep check, so it must keep refreshing even when the AP sleep
-     * feature is disabled — system sleep is a separate config. */
+     * feature is disabled — system sleep is a separate config.
+     * Note: this only extends an already-running AP; it never wakes a
+     * stopped AP (USB/PoE/STA HTTP traffic must not re-enable a slept AP). */
     g_web_server.last_request_time = get_relative_timestamp();
 
+    return AICAM_OK;
+}
+
+aicam_result_t web_server_ap_wake_request(void)
+{
+    if (!g_web_server.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+
+    g_web_server.last_request_time = get_relative_timestamp();
+    g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
+    if (s_ap_timer_wake_sem != NULL) {
+        osSemaphoreRelease(s_ap_timer_wake_sem);
+    }
     return AICAM_OK;
 }
 
@@ -1239,16 +1592,54 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
         return AICAM_OK;
     }
 
-    if (!g_web_server.ap_sleep_enabled ) {
+    if (sl_net_wifi_is_recovering()) {
+        // Let sl_net_thread finish Wi-Fi firmware recovery instead of colliding
+        // with SL_STATUS_BUSY (4) every second.
+        return AICAM_OK;
+    }
+
+    /* Handle explicit AP wake requests (e.g. 2s button long-press or switching
+     * ap_sleep_time from non-0 to 0) on this owner thread, even when
+     * ap_sleep_timeout == 0. Bounded retries handle transient Wi-Fi busy states
+     * without spamming permanent failures; LED is synced to actual AP state. */
+    if (g_web_server.ap_wake_retries > 0) {
+        if (communication_is_interface_connected(NETIF_NAME_WIFI_AP) == AICAM_FALSE) {
+            LOG_SVC_INFO("[WEB_SERVER] Explicit AP wake requested, starting AP (retries left=%u)",
+                         (unsigned)g_web_server.ap_wake_retries);
+            aicam_result_t ret = communication_start_interface(NETIF_NAME_WIFI_AP);
+            if (ret == AICAM_OK) {
+                g_web_server.ap_wake_retries = 0;
+                g_web_server.last_request_time = get_relative_timestamp();
+                device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+            } else {
+                LOG_SVC_ERROR("[WEB_SERVER] Failed to start AP: %d", ret);
+                if (ret == AICAM_ERROR_NOT_SUPPORTED ||
+                    ret == (aicam_result_t)SL_STATUS_NOT_SUPPORTED ||
+                    ret == (aicam_result_t)SL_STATUS_INVALID_STATE ||
+                    g_web_server.ap_wake_retries <= 1) {
+                    g_web_server.ap_wake_retries = 0;
+                    device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
+                } else {
+                    g_web_server.ap_wake_retries--;
+                }
+            }
+        } else {
+            g_web_server.ap_wake_retries = 0;
+            device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
+        }
+        return AICAM_OK;
+    }
+
+    if (!g_web_server.ap_sleep_enabled) {
         return AICAM_OK; // AP sleep feature disabled — everything below is AP-sleep behavior only
     }
 
-    if(g_web_server.ap_sleep_timeout == 0) {
+    if (g_web_server.ap_sleep_timeout == 0) {
         // no sleep timeout, keep AP running
         return AICAM_OK;
     }
-    else if (time_since_last_request >= g_web_server.ap_sleep_timeout) {
-        
+
+    if (time_since_last_request >= g_web_server.ap_sleep_timeout) {
         // Shutdown AP hotspot
         if (communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
             LOG_SVC_INFO("[WEB_SERVER] AP is connected, AP sleep timeout reached (%u seconds), shutting down AP hotspot", (uint32_t)g_web_server.ap_sleep_timeout);
@@ -1261,27 +1652,13 @@ aicam_result_t web_server_ap_sleep_timer_check(void)
                 device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_OFF);
             }
         }
-        
-        return AICAM_OK;
-    } else {
+    } else if (communication_is_interface_connected(NETIF_NAME_WIFI_AP)) {
         // Log remaining time for debugging (only every 60 seconds to avoid spam)
         static uint32_t last_log_time = 0;
         if (current_time - last_log_time >= 60) {
             last_log_time = current_time;
             uint32_t remaining_time = g_web_server.ap_sleep_timeout - time_since_last_request;
             LOG_SVC_DEBUG("[WEB_SERVER] AP sleep timer: %u seconds remaining", remaining_time);
-        }
-
-        if(communication_is_interface_connected(NETIF_NAME_WIFI_AP) == AICAM_FALSE) {
-            LOG_SVC_INFO("[WEB_SERVER] AP is not connected, starting AP");
-            aicam_result_t ret = communication_start_interface(NETIF_NAME_WIFI_AP);
-            if (ret != AICAM_OK) {
-                LOG_SVC_ERROR("[WEB_SERVER] Failed to start AP: %d", ret);
-            }
-            else {
-                // Set indicator to solid on (AP on, system running)
-                device_service_set_indicator_state(SYSTEM_INDICATOR_RUNNING_AP_ON);
-            }
         }
     }
     
@@ -1342,7 +1719,17 @@ aicam_result_t web_server_ap_sleep_timer_update(uint32_t sleep_timeout)
     if (!g_web_server.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
     }
-    LOG_SVC_INFO("[WEB_SERVER] Updating AP sleep timer to %u seconds", sleep_timeout);
+    uint32_t prev_timeout = g_web_server.ap_sleep_timeout;
+    LOG_SVC_INFO("[WEB_SERVER] Updating AP sleep timer from %u to %u seconds",
+                 prev_timeout, sleep_timeout);
     g_web_server.ap_sleep_timeout = sleep_timeout;
+    g_web_server.last_request_time = get_relative_timestamp();
+    if (prev_timeout != 0 && sleep_timeout == 0) {
+        /* Explicit non-0 -> 0 ("never") transition: wake AP if it was asleep. */
+        g_web_server.ap_wake_retries = WEB_SERVER_AP_WAKE_MAX_RETRIES;
+        if (s_ap_timer_wake_sem != NULL) {
+            osSemaphoreRelease(s_ap_timer_wake_sem);
+        }
+    }
     return AICAM_OK;
 }   

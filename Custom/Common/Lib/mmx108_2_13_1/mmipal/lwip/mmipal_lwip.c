@@ -891,31 +891,35 @@ enum mmipal_status mmipal_set_dns_server(uint8_t index, const mmipal_ip_addr_t a
         return MMIPAL_INVALID_ARGUMENT;
     }
 
+    LOCK_TCPIP_CORE();
     dns_setserver(index, &dns_addr);
+    UNLOCK_TCPIP_CORE();
     return MMIPAL_SUCCESS;
 }
 
 enum mmipal_status mmipal_get_dns_server(uint8_t index, mmipal_ip_addr_t addr)
 {
-    const ip_addr_t *dns_addr;
+    ip_addr_t dns_addr_copy;
 
     if (index >= DNS_MAX_SERVERS)
     {
         return MMIPAL_INVALID_ARGUMENT;
     }
 
-    dns_addr = dns_getserver(index);
+    LOCK_TCPIP_CORE();
+    dns_addr_copy = *dns_getserver(index);
+    UNLOCK_TCPIP_CORE();
 
 #if LWIP_IPV4
     /* dns_getserver() returns ip_addr_any if no address configured. */
-    if (!memcmp(dns_addr, &ip_addr_any, sizeof(*dns_addr)))
+    if (!memcmp(&dns_addr_copy, &ip_addr_any, sizeof(dns_addr_copy)))
     {
         addr[0] = '\0';
         return MMIPAL_SUCCESS;
     }
 #endif
 
-    if (ipaddr_ntoa_r(dns_addr, addr, MMIPAL_IPADDR_STR_MAXLEN) == NULL)
+    if (ipaddr_ntoa_r(&dns_addr_copy, addr, MMIPAL_IPADDR_STR_MAXLEN) == NULL)
     {
         return MMIPAL_NO_MEM;
     }

@@ -17,15 +17,6 @@ interface Hole {
 export default function ToolGuide({ refList, scollRef, isLoading, onClose }: ToolGuideProps) {
     const { i18n } = useLingui()
 
-    /**
- * @TODO
- * Edge cases:
- * 1. If boxY is greater than half the viewport, set dialog above box
- * 2. If boxY is less than or equal to half the viewport, set dialog below box
- * 3. If dialog width is greater than viewport width, recalculate dialogX position
- * 4. If box area is outside view, smoothly scroll into view
-    */
-
     // Internal state management
     const [currentStep, setCurrentStep] = useState(0);
     const [isShow, setIsShow] = useState(true);
@@ -65,40 +56,37 @@ export default function ToolGuide({ refList, scollRef, isLoading, onClose }: Too
         }
     }, [])
 
-    const guideList = {
-        // aiInferenceRef: {
-        //     title: i18n._('sys.device_tool.ai_inference'),
-        //     description: i18n._('sys.device_tool.ai_desc'),
-        //     footer: i18n._('common.next_step'),
-        // },
-        currentModelRef: {
+    /* Order must match refList from deviceTool/index.tsx */
+    const guideList = [
+        {
+            title: i18n._('sys.device_tool.guide_preview_title'),
+            description: i18n._('sys.device_tool.guide_preview_desc'),
+            footer: i18n._('common.next_step'),
+        },
+        {
             title: i18n._('sys.device_tool.select_model'),
             description: i18n._('sys.device_tool.model_desc'),
             footer: i18n._('common.next_step'),
         },
-        patternRef: {
-            title: i18n._('sys.device_tool.camera_title'),
-            description: i18n._('sys.device_tool.camera_desc'),
+        {
+            title: i18n._('sys.device_tool.guide_capture_title'),
+            description: i18n._('sys.device_tool.guide_capture_desc'),
             footer: i18n._('common.next_step'),
         },
-        triggerRef: {
+        {
+            title: i18n._('sys.device_tool.guide_power_title'),
+            description: i18n._('sys.device_tool.guide_power_desc'),
+            footer: i18n._('common.next_step'),
+        },
+        {
             title: i18n._('sys.device_tool.trigger'),
             description: i18n._('sys.device_tool.trigger_desc'),
             footer: i18n._('common.next_step'),
         },
-        // importAndOutput: {
-        //     title: i18n._('sys.device_tool.import_and_output'),
-        //     description: i18n._('sys.device_tool.import_and_output_desc'),
-        //     footer: i18n._('common.next_step'),
-        // },
-    }
+    ];
 
-    const totalStep = Object.keys(guideList).length;
-    const content = {
-        title: Object.values(guideList)[currentStep].title,
-        description: Object.values(guideList)[currentStep].description,
-        footer: Object.values(guideList)[currentStep].footer,
-    };
+    const totalStep = guideList.length;
+    const content = guideList[currentStep] ?? guideList[0];
 
     const [toolGuideProps, setToolGuideProps] = useState({
         boxWidth: 0,

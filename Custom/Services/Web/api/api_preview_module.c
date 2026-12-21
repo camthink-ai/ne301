@@ -8,6 +8,7 @@
 #include "websocket_stream_server.h"
 #include "Services/Video/video_stream_hub.h"
 #include "Services/AI/ai_service.h"
+#include "api_ota_module.h"
 #include "web_api.h"
 #include "web_server.h"
 #include "cJSON.h"
@@ -88,10 +89,20 @@ static aicam_result_t preview_start_handler(http_handler_context_t* ctx)
     if (!websocket_stream_server_is_initialized()) {
         return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, "WebSocket server not initialized");
     }
+
+    // Refuse preview start while an OTA upload is actively stopping camera/pipeline
+    if (ota_is_upload_in_progress()) {
+        LOG_SVC_WARN("Preview start rejected: OTA upgrade in progress");
+        return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, "OTA upgrade in progress");
+    }
     
     // Check if already active
     websocket_stream_stats_t stats;
     if (websocket_stream_server_get_stats(&stats) == AICAM_OK && stats.stream_active) {
+        if (!ai_pipeline_is_running() && !ai_pipeline_is_reconfiguring()) {
+            LOG_SVC_INFO("Preview already active but AI pipeline stopped, restarting pipeline");
+            ai_pipeline_start();
+        }
         cJSON *response = cJSON_CreateObject();
         cJSON_AddBoolToObject(response, "success", 1);
         cJSON_AddStringToObject(response, "status", "already_active");

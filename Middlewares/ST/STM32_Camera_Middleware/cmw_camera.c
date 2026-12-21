@@ -81,9 +81,7 @@ CAMERA_Ctx_t  Camera_Ctx;
 DCMIPP_HandleTypeDef hcamera_dcmipp;
 static CMW_Sensor_if_t Camera_Drv;
 
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
 const ISP_IQParamTypeDef *user_isp_init_param = NULL;
-#endif
 
 static union
 {
@@ -178,13 +176,11 @@ ISP_HandleTypeDef* CMW_CAMERA_GetISPHandle(void)
     return NULL;
 }
 
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
 int32_t CMW_CAMERA_SetISPInitParam(const ISP_IQParamTypeDef *isp_param)
 {
     user_isp_init_param = isp_param;
     return CMW_ERROR_NONE;
 }
-#endif
 
 int32_t CMW_CAMERA_SetPipeConfig(uint32_t pipe, CMW_DCMIPP_Conf_t *p_conf, uint32_t *pitch)
 {
@@ -2088,7 +2084,8 @@ static int32_t CMW_CAMERA_OS04C10_Init( CMW_Sensor_Init_t *initSensors_params)
 
   csi_conf.NumberOfLanes = DCMIPP_CSI_TWO_DATA_LANES;
   csi_conf.DataLaneMapping = DCMIPP_CSI_PHYSICAL_DATA_LANES;
-  csi_conf.PHYBitrate = DCMIPP_CSI_PHY_BT_1600;
+  /* Match OS04C10 MIPI_div=2 ~728 Mbps/lane. Was BT_1600 @ ~1456. */
+  csi_conf.PHYBitrate = DCMIPP_CSI_PHY_BT_750;
   ret = HAL_DCMIPP_CSI_SetConfig(&hcamera_dcmipp, &csi_conf);
   if (ret != HAL_OK)
   {

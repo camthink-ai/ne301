@@ -1,15 +1,87 @@
 #include "quick_snapshot.h"
 #include "quick_storage.h"
+#include <math.h>
+#include "storage.h"
+#include "json_config_internal.h"
+
+/* ---- AE verification-based fast convergence (QS_AE_VERIFY) ----
+ * Compile switch: 0 = stock official QS behavior (fixed skip wait);
+ *                 1 = statistics-judged convergence gate (passive + adaptive). */
+#define QS_AE_VERIFY_ENABLE         1
+#define QS_VERIFY_FILL_FLOOR        6U   /* frames: measured physical floor
+                                            (Sept tests: skip=5 grabs black on
+                                            OS04C10; dummy+sensorDelay >= 6) */
+#define QS_VERIFY_MIN_BUDGET_FRAMES 8U   /* budget never below floor+2: the
+                                            first usable stat judgement must
+                                            fit inside the budget or every
+                                            capture degrades to a timeout grab */
+#define QS_VERIFY_TOL               8U   /* luma tolerance: low-lux fine-band
+                                            variant of isp_ae_algo.c
+                                            AE_FINE_TOLERANCE (5 normal / 8-10 low) */
+#define QS_VERIFY_CLAMP_DL          2U  /* clamped-accept: |dL| between samples */
+#define QS_VERIFY_CLAMP_DG          200U /* clamped-accept: |dG| between frames (mdb).
+                                            Must be BELOW the AE fine-adjust steps
+                                            (isp_ae_algo.c: +500/-300 mdb) so that
+                                            active convergence is NOT counted as
+                                            stable; field data shows a converged
+                                            AE has dG=0. */
+#define QS_VERIFY_CLAMP_G_STABLE    3U  /* clamped-accept: G stable for this many frames */
+#define QS_SENSOR_DELAY             3U   /* must match profile sensorDelay */
+/* ---- seed policy ----
+ * 0 = fixed factory seed, never learned/updated;
+ * 1 = learn on in-band exit (persist attributed E/G).
+ * Adaptive budget (QS_VERIFY_EXT_*) must pair with 1: extending the wait
+ * only pays off when the converged point is then learned, otherwise every
+ * wake in a changed scene pays the extension again. */
+#define QS_AE_SEED_LEARN            1
+#define QS_AE_SEED_FIXED_E          30000U  /* us - the 307-era frozen value */
+#define QS_AE_SEED_FIXED_G          6185U   /* mdb */
+#define QS_AE_SEED_NIGHT_E          33000U  /* us - NIGHT converges with E at the ceiling */
+#define QS_AE_SEED_NIGHT_G          20000U  /* mdb - 20dB: the application gain cap
+                                               (OS04C10_GAIN_MAX); higher gains were
+                                               visibly noisy on the PIR board. Still a
+                                               learned-free fixed start. */
+/* ---- adaptive verification budget ----
+ * Downward AE convergence is slower than the base skip budget. Past the
+ * base budget, keep waiting ONLY while |L-target| keeps shrinking (or while
+ * the luma is pinned and the AE is still taking coarse steps, see below);
+ * give up after QS_VERIFY_EXT_STALL consecutive non-improving samples. Hard
+ * cap bounds the worst wake. */
+#define QS_VERIFY_EXT_MAX_MS        3000U
+#define QS_VERIFY_EXT_STALL         3U
+/* Hidden progress: a blown-out or black frame cannot show that the AE is
+ * stepping (the luma stays pinned until the frame leaves saturation), so a
+ * coarse E/G step between samples counts as progress too. Field logs 11-30
+ * and 12-04: a dark-scene seed restored into a bright scene, luma pinned at
+ * 245 while the gain dropped ~2dB/frame. The gate used to require L to be
+ * bit-identical between samples and gave up 800ms after gate start; the
+ * 12-04 wake needed ~1.4-1.9s to come back in band. The L equality is gone
+ * (this branch is already the "luma did not improve" case) and the cap is
+ * raised to 2s, still bounded by QS_VERIFY_EXT_MAX_MS. */
+#define QS_VERIFY_PINNED_MAX_MS     2000U
+/* A start that is far off band - saturated, black, or more than three
+ * tolerances from the target - gets this budget instead of the base skip
+ * budget. The learned day seed can be the converged point of a much darker
+ * scene (field 12-04: the previous evening's 30000us/56dB restored into
+ * morning light). Only the give-up point moves; an in-band or clamped exit
+ * still returns immediately. */
+#define QS_VERIFY_SAT_BUDGET_MS     2000U
+/* What counts as "the AE is still stepping": a gain step of at least this
+ * between two samples (fine settling steps are 300..500mdb and must NOT
+ * count), or an exposure step of at least this share of the previous one. */
+#define QS_VERIFY_AE_MOVE_DG       1000U  /* mdb */
+#define QS_VERIFY_AE_MOVE_DE_PCT     20U  /* % */
 #include "quick_trace.h"
 #include "cmsis_os2.h"
 #include "dev_manager.h"
 #include "aicam_types.h"
 #include "aicam_error.h"
+#include "board_hw.h"
 #include "camera.h"
 #include "jpegc.h"
-#include "draw.h"
-#include "ai_draw.h"
+#include "ai_draw_service.h"
 #include "misc.h"
+#include "device_service.h"
 #include "npu_cache.h"
 #include "mem_map.h"
 #include "common_utils.h"
@@ -56,62 +128,6 @@ static size_t s_ai_fb_size = 0;
 static device_t *s_cam_dev = NULL;
 static device_t *s_jpeg_dev = NULL;
 static device_t *s_light_dev = NULL;
-static device_t *s_draw_dev = NULL;
-
-/* Keep OD/MPE draw contexts across frames to avoid per-frame init/deinit.
- * This is intentionally "service-init free" for quick bootstrap paths:
- * - no font setup (text labels may be disabled by underlying draw impl)
- * - only uses software draw onto RGB565 FB
- * The visual parameters are aligned with ai_draw_service defaults. */
-static aicam_bool_t s_ai_draw_inited = AICAM_FALSE;
-static uint32_t s_ai_draw_w = 0, s_ai_draw_h = 0;
-static od_draw_conf_t s_od_conf = {0};
-static mpe_draw_conf_t s_mpe_conf = {0};
-
-static void qs_ai_draw_deinit(void)
-{
-    if (!s_ai_draw_inited) return;
-    (void)mpe_draw_deinit(&s_mpe_conf);
-    (void)od_draw_deinit(&s_od_conf);
-    memset(&s_od_conf, 0, sizeof(s_od_conf));
-    memset(&s_mpe_conf, 0, sizeof(s_mpe_conf));
-    s_ai_draw_inited = AICAM_FALSE;
-    s_ai_draw_w = 0;
-    s_ai_draw_h = 0;
-}
-
-static void qs_ai_draw_init_if_needed(uint32_t w, uint32_t h)
-{
-    if (w == 0U || h == 0U) return;
-    if (s_ai_draw_inited && s_ai_draw_w == w && s_ai_draw_h == h) return;
-
-    /* Re-init when resolution changes. */
-    qs_ai_draw_deinit();
-
-    /* Align with ai_draw_get_default_config():
-     * - OD: red, line_width=2
-     * - MPE: blue, line_width=2, box_line_width=2, dot_width=4
-     */
-    s_od_conf.p_dst = NULL;
-    s_od_conf.image_width = w;
-    s_od_conf.image_height = h;
-    s_od_conf.line_width = 2;
-    s_od_conf.color = COLOR_RED;
-    (void)od_draw_init(&s_od_conf);
-
-    s_mpe_conf.p_dst = NULL;
-    s_mpe_conf.image_width = w;
-    s_mpe_conf.image_height = h;
-    s_mpe_conf.line_width = 2;
-    s_mpe_conf.box_line_width = 2;
-    s_mpe_conf.dot_width = 4;
-    s_mpe_conf.color = COLOR_BLUE;
-    (void)mpe_draw_init(&s_mpe_conf);
-
-    s_ai_draw_inited = AICAM_TRUE;
-    s_ai_draw_w = w;
-    s_ai_draw_h = h;
-}
 
 static void qs_snapshot_thread(void *argument);
 static void qs_ai_thread(void *argument);
@@ -155,7 +171,7 @@ static void qs_stop_camera_pipes(aicam_bool_t need_ai)
     camera_deinit_but_not_unregister();
 }
 
-static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_model_info_t *model_info_opt)
+static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_model_info_t *model_info_opt, uint32_t effective_mode)
 {
     if (!cfg) return AICAM_ERROR_INVALID_PARAM;
 
@@ -215,10 +231,12 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
         (void)device_ioctl(s_cam_dev, CAM_CMD_SET_PIPE_CTRL, &ctrl, 0);
     }
 
-    /* ISP IQ before start: NVS + stock profiles via quick_storage (no json_config init). */
+    /* ISP IQ before start: NVS + stock profiles via quick_storage (no json_config init).
+     * IR boards pass the day/night effective mode (DAY/NIGHT) resolved by the
+     * snapshot thread; standard boards pass the configured isp_mode verbatim. */
     {
         ISP_IQParamTypeDef isp_param = {0};
-        (void)quick_storage_fill_isp_iq_param(cfg->isp_mode, cfg->grayscale, &isp_param);
+        (void)quick_storage_fill_isp_iq_param(effective_mode, &isp_param);
         (void)device_ioctl(s_cam_dev, CAM_CMD_SET_ISP_PARAM, (uint8_t *)&isp_param, sizeof(isp_param));
     }
 
@@ -229,8 +247,79 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
             sp.mirror_flip = (int)cfg->mirror_flip;
             (void)device_ioctl(s_cam_dev, CAM_CMD_SET_SENSOR_PARAM, (uint8_t *)&sp, sizeof(sp));
         }
+#if QS_AE_VERIFY_ENABLE
+        /* camera-level skip only guards pipeline validity (fill floor:
+         * dummy frames + sensorDelay); convergence waiting moves to
+         * qs_wait_ae_verified() with a budget derived from the user knob. */
+        (void)device_ioctl(s_cam_dev, CAM_CMD_SET_STARTUP_SKIP_FRAMES, NULL, QS_VERIFY_FILL_FLOOR);
+#else
         (void)device_ioctl(s_cam_dev, CAM_CMD_SET_STARTUP_SKIP_FRAMES, NULL, cfg->fast_capture_skip_frames);
+#endif
     }
+
+    /* QS can stream before device_service_init. Apply the validated cap to
+     * both the driver and the ISP before choosing a seed or starting pipes. */
+    if (cfg->has_exposure_cap && camera_exposure_cap_set(cfg->exposure_cap_us) != AICAM_OK) {
+        QB_LOGW("Ignoring invalid exposure cap %lu", (unsigned long)cfg->exposure_cap_us);
+    }
+
+#if QS_AE_VERIFY_ENABLE
+    /* Resume AE from the last verified point instead of the black frame.
+     * Mode-aware seed: the NVS record holds DAY-converged values (visible
+     * light, IR-CUT in). NIGHT captures run the IR profile and converge
+     * near the ceiling (E maxed, G ~30dB, 11-12 field log) — restoring a
+     * DAY seed there costs a 10+ frame climb that outruns the verify
+     * budget (timeout-dark captures). So NIGHT always starts from the
+     * fixed IR seed; only DAY learns/saves to NVS.
+     * QS_AE_SEED_LEARN=1: persisted last state (NVS "ae_state"), learned
+     * on every in-band DAY capture. QS_AE_SEED_LEARN=0: fixed factory seed —
+     * same deterministic start on every wake, no NVS involved. */
+    if (effective_mode == QS_IMAGE_ISP_MODE_NIGHT) {
+        /* Seed follows the configured exposure cap (motion-blur suppression):
+         * default = (33000, 30000); when the AE is capped below the seed's
+         * exposure, shift to the capped profile — E sits at the ceiling and
+         * gain takes over the lost light (+5.2dB per 3.3x exposure cut). */
+        uint32_t seed_e = QS_AE_SEED_NIGHT_E;
+        uint32_t seed_g = QS_AE_SEED_NIGHT_G;
+        uint32_t cap = camera_exposure_cap_get();
+        if (cap < QS_AE_SEED_NIGHT_E) {
+            /* Compensate the lost light in proportion to the exposure cut:
+             * +10*log10(E_default / cap) dB of extra gain (the same rule
+             * that yields the field-calibrated +5.2dB for the 10ms cap),
+             * clamped under the sensor ceiling. E sits at the cap. */
+            seed_e = cap;
+            double db = 10.0 * log10((double)QS_AE_SEED_NIGHT_E / (double)cap);
+            uint32_t comp_mdb = (uint32_t)(db * 1000.0);
+            seed_g = QS_AE_SEED_NIGHT_G + comp_mdb;
+            /* The exposure cut used to be paid back in gain; with the 20 dB
+             * application cap this compensation no longer buys anything, so
+             * the anti-blur scenes (10 ms cap) stay ~5 dB darker. Accepted. */
+            if (seed_g > 20000U) seed_g = 20000U;
+        }
+        (void)camera_ae_set_last(seed_e, seed_g);
+        QT_TRACE("[QS] ", "ae seed (night) e=%lu g=%lu",
+                 (unsigned long)seed_e,
+                 (unsigned long)seed_g);
+    } else {
+#if QS_AE_SEED_LEARN
+        camera_ae_state_record_t ae_rec = {0};
+        if (storage_nvs_read(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                             &ae_rec, sizeof(ae_rec)) == (int)sizeof(ae_rec) &&
+            ae_rec.magic == CAMERA_AE_STATE_MAGIC) {
+            if (camera_ae_set_last(ae_rec.exposure_us, ae_rec.gain_mdb) == AICAM_OK) {
+                QT_TRACE("[QS] ", "ae resume e=%lu g=%lu",
+                         (unsigned long)ae_rec.exposure_us,
+                         (unsigned long)ae_rec.gain_mdb);
+            }
+        }
+#else
+        (void)camera_ae_set_last(QS_AE_SEED_FIXED_E, QS_AE_SEED_FIXED_G);
+        QT_TRACE("[QS] ", "ae resume (fixed) e=%lu g=%lu",
+                 (unsigned long)QS_AE_SEED_FIXED_E,
+                 (unsigned long)QS_AE_SEED_FIXED_G);
+#endif
+    }
+#endif
 
     /* start camera (device layer handles sensor/pipes bring-up) */
     ret = device_start(s_cam_dev);
@@ -242,7 +331,9 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
     if (device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE1_PARAM, (uint8_t *)&cur_pipe1, sizeof(cur_pipe1)) != 0) {
         return AICAM_ERROR_IO;
     }
+    jpegc_session_lock();
     if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&jp, sizeof(jp)) != 0) {
+        jpegc_session_unlock();
         return AICAM_ERROR_IO;
     }
     jp.ImageWidth = (uint32_t)cur_pipe1.width;
@@ -250,9 +341,214 @@ static int qs_prepare_camera_and_jpeg(const qs_snapshot_config_t *cfg, const nn_
     jp.ChromaSubsampling = JPEG_420_SUBSAMPLING;
     jp.ImageQuality = (cfg->fast_capture_jpeg_quality == 0) ? ENC_DEFAULT_IMAGE_QUALITY : cfg->fast_capture_jpeg_quality;
     (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&jp, sizeof(jp));
+    jpegc_session_unlock();
 
     return 0;
 }
+
+
+#if QS_AE_VERIFY_ENABLE
+/* Convergence gate judged from ISP statistics (same source the AE loop
+ * reads) instead of a fixed skip-frame wait. Passive: no exposure writes,
+ * the AE loop keeps running; we only decide WHEN the frame is good.
+ * Exit codes: 1 = in-band, 2 = clamped-accept, 3 = timeout/no-stats.
+ *
+ * On exit=1 the *attributed* exposure/gain are returned via seed_e/seed_g:
+ * the values that produced the verified frame (written ~QS_SENSOR_DELAY
+ * frames earlier), NOT the AE's latest write — the AE gain limit-cycle
+ * keeps moving between write and effect, a "latest-write" seed lands at a
+ * random cycle phase and alternates the next wake's starting point.
+ *
+ * out_luma / out_tgt (nullable) publish what the gate judged: the luma of
+ * the last stats sample and the AE target it was compared against. The
+ * caller uses them to qualify a timeout (bright-side seed demotion). */
+static int qs_wait_ae_verified(uint32_t budget_ms,
+                               uint32_t *seed_e, uint32_t *seed_g,
+                               uint8_t *out_luma, uint8_t *out_tgt)
+{
+    uint32_t t0 = HAL_GetTick();
+    uint8_t tgt = 0, L = 0, L_prev = 0;
+    uint32_t fid = 0, fid_prev = 0;
+    int have_prev = 0;
+    int32_t d_prev = 0x7FFFFFFF;
+    uint32_t stall = 0;
+    uint32_t extended_from = 0;
+    uint32_t g_prev = 0;
+    uint32_t e_prev = 0;    /* previous sample's AE exposure (hidden-progress test) */
+    uint8_t g_stable = 0;   /* consecutive frames with |dG| <= QS_VERIFY_CLAMP_DG */
+    uint32_t exp_ceiling = camera_exposure_ceiling_get();   /* AE-reachable max */
+    /* ring of last E/G writes indexed by stats frame id, for attribution */
+    struct { uint32_t fid; uint32_t e, g; } ring[8] = {0};
+    uint32_t eff_budget = budget_ms;   /* raised for a far-off start */
+
+    if (out_luma) *out_luma = 0;
+    if (out_tgt) *out_tgt = 0;
+
+    if (camera_ae_get_target(&tgt) != AICAM_OK) {
+        QT_TRACE("[QS] ", "verify: no target, fall through");
+        return 3;
+    }
+    if (out_tgt) *out_tgt = tgt;
+    QT_TRACE("[QS] ", "verify begin tgt=%u budget=%lums",
+             (unsigned)tgt, (unsigned long)budget_ms);
+
+    while ((HAL_GetTick() - t0) < QS_VERIFY_EXT_MAX_MS) {
+        uint32_t elapsed = HAL_GetTick() - t0;
+        uint8_t dl;
+        uint32_t e = 0, g = 0;
+        int32_t d;
+
+        /* past the (possibly raised) budget: keep waiting only while
+         * converging */
+        if (elapsed >= eff_budget && stall >= QS_VERIFY_EXT_STALL) {
+            break;
+        }
+
+        if (camera_stats_get_luma(&L, &fid) != AICAM_OK ||
+            fid < QS_VERIFY_FILL_FLOOR || fid == fid_prev) {
+            osDelay(5);
+            continue;
+        }
+        camera_ae_get_last(&e, &g);
+        ring[fid & 7U].fid = fid;
+        ring[fid & 7U].e = e;
+        ring[fid & 7U].g = g;
+
+        /* A far-off start (saturated, black, or > 3 tolerances from target)
+         * gets the long give-up point from the first sample it is seen in;
+         * the check repeats until the budget has been extended so a scene
+         * that only turns extreme a few frames later is covered too. */
+        if (eff_budget == budget_ms && QS_VERIFY_SAT_BUDGET_MS > budget_ms &&
+            (L >= 240U || L <= 8U ||
+             L > (uint8_t)(tgt + 3U * QS_VERIFY_TOL) ||
+             (tgt > 3U * QS_VERIFY_TOL && L < (uint8_t)(tgt - 3U * QS_VERIFY_TOL)))) {
+            eff_budget = QS_VERIFY_SAT_BUDGET_MS;
+            QT_TRACE("[QS] ", "verify budget up to %lums (far-off start L=%u)",
+                     (unsigned long)eff_budget, (unsigned)L);
+        }
+
+        /* convergence progress tracker: |L-target| must keep shrinking */
+        d = (int32_t)L - (int32_t)tgt;
+        if (d < 0) d = -d;
+        if (have_prev) {
+            uint32_t dg_step = (uint32_t)(g > g_prev ? (g - g_prev) : (g_prev - g));
+            uint32_t de_step = (uint32_t)(e > e_prev ? (e - e_prev) : (e_prev - e));
+            int ae_stepping = (dg_step >= QS_VERIFY_AE_MOVE_DG) ||
+                              (de_step >= e_prev / (100U / QS_VERIFY_AE_MOVE_DE_PCT));
+
+            if (d < d_prev) {
+                stall = 0;
+                if (elapsed >= budget_ms && !extended_from) {
+                    extended_from = 1;
+                    QT_TRACE("[QS] ", "verify extend (converging) L=%u",
+                             (unsigned)L);
+                }
+            } else if (ae_stepping && elapsed < QS_VERIFY_PINNED_MAX_MS) {
+                /* Hidden progress: the luma is pinned (blown-out or black
+                 * frame) while the AE is still taking coarse steps. The image
+                 * cannot change until the frame leaves saturation, so keep
+                 * the gate alive until it does; from there on the regular
+                 * tracker takes over. No exact-L test: this branch already
+                 * means "the luma did not improve", and a saturated frame
+                 * wobbles by a level or two. Bounded by QS_VERIFY_PINNED_MAX_MS
+                 * so a scene that never leaves saturation still gives up. */
+                stall = 0;
+                if (elapsed >= budget_ms && !extended_from) {
+                    extended_from = 1;
+                    QT_TRACE("[QS] ", "verify extend (ae stepping) L=%u e=%lu g=%lu",
+                             (unsigned)L, (unsigned long)e, (unsigned long)g);
+                }
+            } else {
+                stall++;
+            }
+        }
+        d_prev = d;
+        e_prev = e;
+
+        /* in-band: same criterion family as the AE loop fine band */
+        if (L >= (uint8_t)((tgt > QS_VERIFY_TOL) ? (tgt - QS_VERIFY_TOL) : 0) &&
+            L <= (uint8_t)(tgt + QS_VERIFY_TOL)) {
+            /* attribute: the grabbed frame is ~the next frame after this
+             * verdict, produced by the write QS_SENSOR_DELAY frames back */
+            uint32_t want = (fid + 1U > QS_SENSOR_DELAY) ? (fid + 1U - QS_SENSOR_DELAY) : 0;
+            if (seed_e && seed_g && ring[want & 7U].fid == want) {
+                *seed_e = ring[want & 7U].e;
+                *seed_g = ring[want & 7U].g;
+            } else if (seed_e && seed_g) {
+                *seed_e = e;
+                *seed_g = g;
+            }
+            QT_TRACE("[QS] ", "verify exit=1 inband L=%u e=%lu g=%lu +%lums",
+                     (unsigned)L, (unsigned long)e, (unsigned long)g,
+                     (unsigned long)(HAL_GetTick() - t0));
+            if (out_luma) *out_luma = L;
+            return 1;
+        }
+        /* clamped-accept: exposure at its ceiling (the one the AE can reach
+         * under anti-flicker — comparing against the sensor limit instead made
+         * this exit, and the dark-scene seed saving behind it, unreachable in
+         * the 50Hz day profile), gain STABLE for N frames,
+         * and luma settled -> the AE has converged to the best the scene
+         * allows. Using gain STABILITY (|dG| <= 500mdb for 3 consecutive
+         * stat frames) instead of a fixed gain threshold: field data
+         * (11-10 overnight) showed the AE middleware converges to G~32400
+         * in dark scenes — below the sensor's 72000 ceiling — so a fixed
+         * threshold either fired too early or never fired at all.
+         * Bright-side guard (field log 11-26): stability alone is NOT
+         * enough — a dark-scene seed restored into a much brighter scene
+         * (PIR wake at 06:00 vs 07:00) starts fully blown out, and the AE
+         * holds still for the first frames, so the 3-frame stability
+         * counter accepted an all-white frame. Only accept when the luma
+         * is on the dark side or near the band (<= target + 2 tolerances);
+         * a blown-out frame then falls through to the adaptive extension,
+         * which is proven to complete the downward climb (~556ms) and
+         * exit=1 with a correct image. */
+        dl = (uint8_t)(L_prev > L ? (L_prev - L) : (L - L_prev));
+        {
+            uint32_t dg = (uint32_t)(g > g_prev ? (g - g_prev) : (g_prev - g));
+            if (dg <= QS_VERIFY_CLAMP_DG) {
+                if (g_stable < 255) g_stable++;
+            } else {
+                g_stable = 0;
+            }
+            g_prev = g;
+        }
+        if (have_prev &&
+            e >= exp_ceiling &&
+            g_stable >= QS_VERIFY_CLAMP_G_STABLE &&
+            dl <= QS_VERIFY_CLAMP_DL &&
+            L <= (uint8_t)(tgt + 2U * QS_VERIFY_TOL)) {
+            /* Populate the seed outputs: the AE has converged to a stable
+             * ceiling — these values are the best starting point for the
+             * next wake. Without this, exit=2 saves (0,0) and the next
+             * wake clamps to minimum, recreating the cold start. */
+            if (seed_e && seed_g) {
+                uint32_t want = (fid + 1U > QS_SENSOR_DELAY) ? (fid + 1U - QS_SENSOR_DELAY) : 0;
+                if (ring[want & 7U].fid == want) {
+                    *seed_e = ring[want & 7U].e;
+                    *seed_g = ring[want & 7U].g;
+                } else {
+                    *seed_e = e;
+                    *seed_g = g;
+                }
+            }
+            QT_TRACE("[QS] ", "verify exit=2 clamp L=%u e=%lu g=%lu +%lums",
+                     (unsigned)L, (unsigned long)e, (unsigned long)g,
+                     (unsigned long)(HAL_GetTick() - t0));
+            if (out_luma) *out_luma = L;
+            return 2;
+        }
+        L_prev = L;
+        fid_prev = fid;
+        have_prev = 1;
+        osDelay(5);
+    }
+    QT_TRACE("[QS] ", "verify exit=3 timeout L=%u +%lums",
+             (unsigned)L, (unsigned long)(HAL_GetTick() - t0));
+    if (out_luma) *out_luma = L;
+    return 3;
+}
+#endif
 
 static void qs_snapshot_thread(void *argument)
 {
@@ -323,8 +619,26 @@ static void qs_snapshot_thread(void *argument)
         qt_prof_step(&prof, "[QS] snap:ai_info ");
     }
 
-    /* light control: follow device_service fast path behavior (AUTO treated as ON) */
-    if (s_cfg.light_mode != QS_LIGHT_MODE_OFF) {
+    /* Light control for the capture — board-variant split:
+     * IR boards: day/night evaluation (device_service is NOT running in the
+     *   sleep-wake fast path, so the config + isp_mode come from NVS via
+     *   quick_storage; AUTO evaluates TIME/LIGHT_SENSOR, ISP_STATS is not
+     *   feasible before the stream starts -> day). capture_prepare also
+     *   switches the IR-CUT filter per the effective mode.
+     * Standard boards: keep the legacy light_mode logic (AUTO treated as ON,
+     *   CUSTOM = white-light schedule window). */
+    uint32_t eff_mode = s_cfg.isp_mode;
+    if (board_is_ir() == AICAM_TRUE) {
+        day_night_config_t dn_cfg;
+        aicam_bool_t ir_on = AICAM_FALSE;
+        uint8_t ir_bri = 0U;
+        (void)quick_storage_read_day_night_config(&dn_cfg);
+        eff_mode = device_service_day_night_capture_prepare(&dn_cfg, s_cfg.isp_mode, &ir_on, &ir_bri);
+        if (ir_on) {
+            qs_light_set(AICAM_TRUE, ir_bri);
+        }
+    }
+    else if (s_cfg.light_mode != QS_LIGHT_MODE_OFF) {
         aicam_bool_t light_on = AICAM_FALSE;
         if (s_cfg.light_mode == QS_LIGHT_MODE_ON) light_on = AICAM_TRUE;
         else if (s_cfg.light_mode == QS_LIGHT_MODE_AUTO) light_on = AICAM_TRUE;
@@ -344,7 +658,7 @@ static void qs_snapshot_thread(void *argument)
     }
 
     /* init camera/jpeg based on config (+ model info if needed) */
-    int prep = qs_prepare_camera_and_jpeg(&s_cfg, model_info_opt);
+    int prep = qs_prepare_camera_and_jpeg(&s_cfg, model_info_opt, eff_mode);
     if (prep != 0) {
         QT_TRACE("[QS] ", "prepare cam/jpeg fail %d", prep);
         (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
@@ -353,53 +667,123 @@ static void qs_snapshot_thread(void *argument)
     }
     qt_prof_step(&prof, "[QS] snap:prep ");
 
-    /* capture pipe1 buffer (+ pipe2 buffer if AI) */
+#if QS_AE_VERIFY_ENABLE
+    /* convergence gate: judge from stats instead of the fixed skip wait */
+    int verify_exit = 3;
+    uint32_t seed_e = 0, seed_g = 0;
+    uint8_t vfy_luma = 0, vfy_tgt = 0;   /* luma/target the gate judged */
+    {
+        pipe_params_t vp = {0};
+        uint32_t fps = 30;
+        uint32_t budget_frames;
+        if (device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE1_PARAM,
+                         (uint8_t *)&vp, sizeof(vp)) == 0 && vp.fps > 0) {
+            fps = (uint32_t)vp.fps;
+        }
+        budget_frames = (s_cfg.fast_capture_skip_frames > QS_VERIFY_MIN_BUDGET_FRAMES)
+                        ? s_cfg.fast_capture_skip_frames : QS_VERIFY_MIN_BUDGET_FRAMES;
+        verify_exit = qs_wait_ae_verified((budget_frames * 1000U) / fps,
+                                          &seed_e, &seed_g, &vfy_luma, &vfy_tgt);
+        qt_prof_step(&prof, "[QS] snap:vfy ");
+    }
+#endif
+
+    /* Grab pipe1 (+ pipe2 if AI) back-to-back. Any work between the two GETs
+     * (esp. NVS AE-seed writes below) lets the sensor keep streaming so
+     * pipe2's latest READY races ahead of the held pipe1 frame_id — the
+     * classic "pipe2 frame_id != s_frame_id: 18 != 7" warning. */
     camera_buffer_with_frame_id_t pipe1 = {0};
     int fb_ret = device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE1_BUFFER_WITH_FRAME_ID, (uint8_t *)&pipe1, 0);
-    if (fb_ret == AICAM_OK && pipe1.buffer && pipe1.size > 0) {
-        s_main_fb = pipe1.buffer;
-        s_main_fb_size = (size_t)pipe1.size;
-        s_frame_id = pipe1.frame_id;
-        (void)osEventFlagsSet(s_evt, QS_FLAG_FRAME_READY);
-        QT_TRACE("[QS] ", "pipe1 frame %lu size %lu",
-                 (unsigned long)s_frame_id,
-                 (unsigned long)s_main_fb_size);
-        qt_prof_step(&prof, "[QS] snap:pipe1 ");
-    } else {
+    if (fb_ret != AICAM_OK || !pipe1.buffer || pipe1.size == 0) {
         qs_stop_camera_pipes(need_ai);
         QT_TRACE("[QS] ", "pipe1 get fail %d", fb_ret);
         (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
         osThreadExit();
         return;
     }
-    // printf("[QS]end1, %lu ms\r\n", HAL_GetTick());
+    s_main_fb = pipe1.buffer;
+    s_main_fb_size = (size_t)pipe1.size;
+    s_frame_id = pipe1.frame_id;
+    (void)osEventFlagsSet(s_evt, QS_FLAG_FRAME_READY);
+    QT_TRACE("[QS] ", "pipe1 frame %lu size %lu",
+             (unsigned long)s_frame_id,
+             (unsigned long)s_main_fb_size);
+    qt_prof_step(&prof, "[QS] snap:pipe1 ");
 
     if (need_ai) {
         camera_buffer_with_frame_id_t pipe2 = {0};
         int pipe2_ret = device_ioctl(s_cam_dev, CAM_CMD_GET_PIPE2_BUFFER_WITH_FRAME_ID, (uint8_t *)&pipe2, 0);
-        if (pipe2_ret == AICAM_OK && pipe2.buffer && pipe2.size > 0) {
-            s_ai_fb = pipe2.buffer;
-            s_ai_fb_size = (size_t)pipe2.size;
-            (void)osEventFlagsSet(s_evt, QS_FLAG_AI_FRAME_READY);
-            qt_prof_step(&prof, "[QS] snap:pipe2 ");
-            if (pipe2.frame_id != s_frame_id) {
-                QB_LOGW("pipe2 frame_id != s_frame_id: %lu != %lu",
-                        (unsigned long)pipe2.frame_id,
-                        (unsigned long)s_frame_id);
-            }
-        } else {
+        if (pipe2_ret != AICAM_OK || !pipe2.buffer || pipe2.size == 0) {
             qs_stop_camera_pipes(need_ai);
             QT_TRACE("[QS] ", "pipe2 get fail %d", pipe2_ret);
             (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
             osThreadExit();
             return;
         }
-        // printf("[QS]end2, %lu ms\r\n", HAL_GetTick());
+        s_ai_fb = pipe2.buffer;
+        s_ai_fb_size = (size_t)pipe2.size;
+        (void)osEventFlagsSet(s_evt, QS_FLAG_AI_FRAME_READY);
+        qt_prof_step(&prof, "[QS] snap:pipe2 ");
+        /* ±1 can still happen: pipe1/pipe2 FrameEvents interleave with the
+         * shared VSYNC counter; large gaps should be gone after the reorder. */
+        if (pipe2.frame_id != s_frame_id) {
+            QB_LOGW("pipe2 frame_id != s_frame_id: %lu != %lu",
+                    (unsigned long)pipe2.frame_id,
+                    (unsigned long)s_frame_id);
+        }
     }
+
+#if QS_AE_VERIFY_ENABLE
+#if QS_AE_SEED_LEARN
+    /* Persist AE seed AFTER both pipe buffers are held — NVS can take many
+     * frame times and must not sit between pipe1/pipe2 grabs. */
+    if ((verify_exit == 1 || verify_exit == 2) &&
+        eff_mode != QS_IMAGE_ISP_MODE_NIGHT) {
+        camera_ae_state_record_t rec = {0};
+        rec.magic = CAMERA_AE_STATE_MAGIC;
+        rec.exposure_us = seed_e;
+        rec.gain_mdb = seed_g;
+        if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                              &rec, sizeof(rec)) != (int)sizeof(rec)) {
+            QT_TRACE("[QS] ", "ae save fail");
+        } else {
+            QT_TRACE("[QS] ", "ae saved e=%lu g=%lu",
+                     (unsigned long)rec.exposure_us,
+                     (unsigned long)rec.gain_mdb);
+        }
+    } else if (verify_exit == 3 &&
+               eff_mode != QS_IMAGE_ISP_MODE_NIGHT &&
+               vfy_luma > (uint8_t)(vfy_tgt + 2U * QS_VERIFY_TOL)) {
+        /* Bright-side timeout: demote seed so the next wake does not replay
+         * the same blown-out climb (high E/G from a previous climb would
+         * start already saturated and burn the whole verify budget). */
+        camera_ae_state_record_t rec = {0};
+        uint32_t low_e = EXPOSURE_MIN;
+        uint32_t cap_now = camera_exposure_cap_get();
+        if (cap_now < low_e) low_e = cap_now;
+        rec.magic = CAMERA_AE_STATE_MAGIC;
+        rec.exposure_us = low_e;
+        rec.gain_mdb = 0;
+        if (storage_nvs_write(NVS_USER, NVS_KEY_AE_LAST_STATE,
+                              &rec, sizeof(rec)) != (int)sizeof(rec)) {
+            QT_TRACE("[QS] ", "ae demote fail");
+        } else {
+            QT_TRACE("[QS] ", "ae seed demoted (bright timeout) L=%u e=%lu",
+                     (unsigned)vfy_luma, (unsigned long)low_e);
+        }
+    } else {
+        QT_TRACE("[QS] ", "ae seed kept (verify exit=%d)", verify_exit);
+    }
+#else
+    QT_TRACE("[QS] ", "ae seed fixed (verify exit=%d)", verify_exit);
+#endif
+#endif
+
     printf("SNAP: %lu ms\r\n", HAL_GetTick());
 
-    /* turn light off after capture */
-    if (s_cfg.light_mode != QS_LIGHT_MODE_OFF) {
+    /* turn light off after capture — IR boards always (the wake path returns
+     * to sleep); standard boards only if the light config could have lit it */
+    if (board_is_ir() == AICAM_TRUE || s_cfg.light_mode != QS_LIGHT_MODE_OFF) {
         qs_light_set(AICAM_FALSE, 0);
     }
 
@@ -409,23 +793,28 @@ static void qs_snapshot_thread(void *argument)
 
     /* JPEG encode using pipe1 buffer */
     if (s_main_fb && s_main_fb_size > 0) {
+        jpegc_session_lock();
         if (device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
             unsigned char *out = NULL;
             int out_len = device_ioctl(s_jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)&out, 0);
             if (out && out_len > 0) {
                 /* detach from jpegc internal ownership (see quick_readme.md) */
                 (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_UNSHARE_ENC_BUFFER, out, 0);
+                jpegc_session_unlock();
                 s_jpeg_data = (uint8_t *)out;
                 s_jpeg_size = (size_t)out_len;
                 (void)osEventFlagsSet(s_evt, QS_FLAG_JPEG_READY);
                 QT_TRACE("[QS] ", "jpeg %luB", (unsigned long)s_jpeg_size);
                 qt_prof_step(&prof, "[QS] snap:jpeg ");
             } else {
+                jpegc_session_unlock();
                 QT_TRACE("[QS] ", "jpeg out fail %d", out_len);
                 (void)osEventFlagsSet(s_evt, QS_FLAG_ERROR_ABORT);
                 osThreadExit();
                 return;
             }
+        } else {
+            jpegc_session_unlock();
         }
     }
 
@@ -490,15 +879,20 @@ static void qs_ai_thread(void *argument)
 
     s_ai_inference_time_ms = 0;
     if (s_ai_fb && s_ai_fb_size > 0) {
-        memset(&s_ai_result, 0, sizeof(s_ai_result));
+        /* Drop any prior owned snapshot before replacing. */
+        nn_result_release(&s_ai_result);
 
         /* thresholds from config are stored as uint32; device_service uses float. */
         (void)nn_set_confidence_threshold((float)s_cfg.confidence_threshold / 100.0f);
         (void)nn_set_nms_threshold((float)s_cfg.nms_threshold / 100.0f);
 
         uint32_t start = osKernelGetTickCount();
-        (void)nn_inference_frame(s_ai_fb, s_ai_fb_size, &s_ai_result);
+        /* Freeze under nn mutex inside owned inference - no post-unlock race. */
+        if (nn_inference_frame_owned(s_ai_fb, s_ai_fb_size, &s_ai_result) != 0) {
+            memset(&s_ai_result, 0, sizeof(s_ai_result));
+        }
         s_ai_inference_time_ms = osKernelGetTickCount() - start;
+
         QT_TRACE("[QS] ", "infer %lums valid=%u type=%d",
                  (unsigned long)s_ai_inference_time_ms,
                  (unsigned)s_ai_result.is_valid,
@@ -526,63 +920,59 @@ static void qs_ai_thread(void *argument)
      * (flash or SD). Overriding silently dropped the AI image on flash-only units
      * and wasted an encode + leaked the jpegc buffer when the toggle was off. */
     if (s_cfg.capture_storage_ai) {
-        if (!s_draw_dev) {
-            s_draw_dev = device_find_pattern(DRAW_DEVICE_NAME, DEV_TYPE_VIDEO);
+        flags = osEventFlagsWait(s_evt, QS_FLAG_JPEG_READY | QS_FLAG_ERROR_ABORT, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
+        if (flags & QS_FLAG_ERROR_ABORT) {
+            (void)osEventFlagsSet(s_evt, QS_FLAG_AI_ERROR_ABORT);
+            osThreadExit();
+            return;
         }
-        if (s_draw_dev) {
-            flags = osEventFlagsWait(s_evt, QS_FLAG_JPEG_READY | QS_FLAG_ERROR_ABORT, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
-            if (flags & QS_FLAG_ERROR_ABORT) {
-                (void)osEventFlagsSet(s_evt, QS_FLAG_AI_ERROR_ABORT);
-                osThreadExit();
-                return;
-            }
-            qt_prof_step(&prof, "[QS] ai:draw ");
+        qt_prof_step(&prof, "[QS] ai:draw ");
 
-            /* Draw AI results on the captured main frame (RGB565), then encode another JPEG. */
-            if (s_main_fb && s_main_fb_size > 0) {
-                uint32_t w = 0, h = 0;
-                qs_get_pipe1_wh(&s_cfg, &w, &h);
+        /* Overlay via shared ai_draw_service (OD/MPE/SPE/ISEG). Owned QS
+         * results intentionally drop ISEG pixel masks for upload size; draw
+         * then uses the rectangular fallback. Init/draw failure still allows
+         * encoding a copy without overlay. */
+        if (s_main_fb && s_main_fb_size > 0) {
+            uint32_t w = 0, h = 0;
+            qs_get_pipe1_wh(&s_cfg, &w, &h);
 
-                if (w > 0 && h > 0) {
-                    qs_ai_draw_init_if_needed(w, h);
-
-                    if (s_ai_draw_inited && s_ai_result.type == PP_TYPE_OD) {
-                        s_od_conf.p_dst = s_main_fb;
-                        s_od_conf.image_width = w;
-                        s_od_conf.image_height = h;
-                        for (int i = 0; i < s_ai_result.od.nb_detect; i++) {
-                            (void)od_draw_result(&s_od_conf, (od_detect_t *)&s_ai_result.od.detects[i]);
-                        }
-                    } else if (s_ai_draw_inited && s_ai_result.type == PP_TYPE_MPE) {
-                        s_mpe_conf.p_dst = s_main_fb;
-                        s_mpe_conf.image_width = w;
-                        s_mpe_conf.image_height = h;
-                        for (int i = 0; i < s_ai_result.mpe.nb_detect; i++) {
-                            (void)mpe_draw_result(&s_mpe_conf, (mpe_detect_t *)&s_ai_result.mpe.detects[i]);
-                        }
-                    } else {
-                        /* Unknown postprocess type: still allow saving a copy (no overlay). */
+            if (w > 0 && h > 0) {
+                if (!ai_draw_is_initialized()) {
+                    ai_draw_config_t draw_cfg;
+                    ai_draw_get_default_config(&draw_cfg);
+                    draw_cfg.image_width = w;
+                    draw_cfg.image_height = h;
+                    if (ai_draw_service_init(&draw_cfg) != AICAM_OK) {
+                        QT_TRACE("[QS] ", "ai_draw init fail - encode without overlay");
                     }
+                }
 
-                    /* Encode AI-overlay JPEG (same lifecycle rules as s_jpeg_data). */
-                    jpegc_params_t enc_params = {0};
-                    if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
-                        if (device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
-                            if (s_jpeg_dev && device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
-                                unsigned char *out = NULL;
-                                int out_len = device_ioctl(s_jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)&out, 0);
-                                if (out && out_len > 0) {
-                                    (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_UNSHARE_ENC_BUFFER, out, 0);
-                                    s_ai_jpeg_data = (uint8_t *)out;
-                                    s_ai_jpeg_size = (size_t)out_len;
-                                    (void)osEventFlagsSet(s_evt, QS_FLAG_AI_JPEG_READY);
-                                    QT_TRACE("[QS] ", "ai jpeg %luB", (unsigned long)s_ai_jpeg_size);
-                                    qt_prof_step(&prof, "[QS] ai:jpeg2 ");
-                                }
+                if (ai_draw_is_initialized() && s_ai_result.is_valid) {
+                    if (ai_draw_results(s_main_fb, w, h, &s_ai_result) != AICAM_OK) {
+                        QT_TRACE("[QS] ", "ai_draw fail - encode without/partial overlay");
+                    }
+                }
+
+                /* Encode AI-overlay JPEG (same lifecycle rules as s_jpeg_data). */
+                jpegc_params_t enc_params = {0};
+                jpegc_session_lock();
+                if (device_ioctl(s_jpeg_dev, JPEGC_CMD_GET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
+                    if (device_ioctl(s_jpeg_dev, JPEGC_CMD_SET_ENC_PARAM, (uint8_t *)&enc_params, sizeof(jpegc_params_t)) == 0) {
+                        if (s_jpeg_dev && device_ioctl(s_jpeg_dev, JPEGC_CMD_INPUT_ENC_BUFFER, s_main_fb, (uint32_t)s_main_fb_size) == 0) {
+                            unsigned char *out = NULL;
+                            int out_len = device_ioctl(s_jpeg_dev, JPEGC_CMD_OUTPUT_ENC_BUFFER, (unsigned char *)&out, 0);
+                            if (out && out_len > 0) {
+                                (void)device_ioctl(s_jpeg_dev, JPEGC_CMD_UNSHARE_ENC_BUFFER, out, 0);
+                                s_ai_jpeg_data = (uint8_t *)out;
+                                s_ai_jpeg_size = (size_t)out_len;
+                                (void)osEventFlagsSet(s_evt, QS_FLAG_AI_JPEG_READY);
+                                QT_TRACE("[QS] ", "ai jpeg %luB", (unsigned long)s_ai_jpeg_size);
+                                qt_prof_step(&prof, "[QS] ai:jpeg2 ");
                             }
                         }
                     }
                 }
+                jpegc_session_unlock();
             }
         }
     }

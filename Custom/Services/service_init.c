@@ -1302,6 +1302,34 @@ aicam_result_t service_set_netif_all_failed(aicam_bool_t failed)
     return AICAM_OK;
 }
 
+aicam_result_t service_set_event_flags(uint32_t flags, aicam_bool_t set)
+{
+    if (!g_service_ready_flags) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    if (flags == 0) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+
+    uint32_t result = set ? osEventFlagsSet(g_service_ready_flags, flags)
+                          : osEventFlagsClear(g_service_ready_flags, flags);
+    if (result & osFlagsError) {
+        return AICAM_ERROR;
+    }
+    return AICAM_OK;
+}
+
+aicam_bool_t service_wait_event_quiet(uint32_t flags, aicam_bool_t wait_all, uint32_t timeout_ms)
+{
+    if (!g_service_ready_flags || flags == 0) {
+        return AICAM_FALSE;
+    }
+
+    uint32_t option = (wait_all ? osFlagsWaitAll : osFlagsWaitAny) | osFlagsNoClear;
+    uint32_t result = osEventFlagsWait(g_service_ready_flags, flags, option, timeout_ms);
+    return ((result & osFlagsError) == 0U) ? AICAM_TRUE : AICAM_FALSE;
+}
+
 /* ==================== Debug Helper Functions ==================== */
 
 /**

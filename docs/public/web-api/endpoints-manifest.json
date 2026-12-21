@@ -1,10 +1,10 @@
 {
   "base_path": "/api/v1",
-  "total_endpoints": 176,
+  "total_endpoints": 189,
   "modules": {
     "ai_management": {
       "source": "Custom/Services/Web/api/api_ai_management_module.c",
-      "source_sha256": "835b997bd3f82087",
+      "source_sha256": "cea4d64b9d056fcc",
       "routes": [
         {
           "method": "GET",
@@ -64,7 +64,7 @@
     },
     "capture": {
       "source": "Custom/Services/Web/api/api_capture_module.c",
-      "source_sha256": "bfd8a1abd02bdc85",
+      "source_sha256": "92506a3449697fe0",
       "routes": [
         {
           "method": "GET",
@@ -112,12 +112,42 @@
     },
     "device": {
       "source": "Custom/Services/Web/api/api_device_module.c",
-      "source_sha256": "80e72b6afc378195",
+      "source_sha256": "996fa6186917b73f",
       "routes": [
+        {
+          "method": "GET",
+          "path": "/api/v1/device/day-night/config",
+          "handler": "device_day_night_config_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/device/day-night/config",
+          "handler": "device_day_night_config_handler",
+          "require_auth": true
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/device/day-night/status",
+          "handler": "device_day_night_status_handler",
+          "require_auth": true
+        },
         {
           "method": "GET",
           "path": "/api/v1/device/info",
           "handler": "device_info_handler",
+          "require_auth": true
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/device/usb",
+          "handler": "device_usb_status_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/device/usb/config",
+          "handler": "device_usb_config_handler",
           "require_auth": true
         },
         {
@@ -164,6 +194,18 @@
         },
         {
           "method": "GET",
+          "path": "/api/v1/device/stream/config",
+          "handler": "device_stream_config_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/device/stream/config",
+          "handler": "device_stream_config_handler",
+          "require_auth": true
+        },
+        {
+          "method": "GET",
           "path": "/api/v1/device/sys-clk/config",
           "handler": "device_sys_clk_config_handler",
           "require_auth": true
@@ -205,6 +247,18 @@
           "require_auth": true
         },
         {
+          "method": "GET",
+          "path": "/api/v1/system/ntp/config",
+          "handler": "system_ntp_config_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/ntp/config",
+          "handler": "system_ntp_config_handler",
+          "require_auth": true
+        },
+        {
           "method": "POST",
           "path": "/api/v1/device/name",
           "handler": "device_name_handler",
@@ -226,6 +280,12 @@
           "method": "POST",
           "path": "/api/v1/system/restart",
           "handler": "system_restart_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/sleep",
+          "handler": "system_sleep_handler",
           "require_auth": true
         },
         {
@@ -532,7 +592,7 @@
     },
     "model_validation": {
       "source": "Custom/Services/Web/api/api_model_validation_module.c",
-      "source_sha256": "4865b8c0fe42b38a",
+      "source_sha256": "adf561f037a89fbb",
       "routes": [
         {
           "method": "POST",
@@ -550,7 +610,7 @@
     },
     "mqtt": {
       "source": "Custom/Services/Web/api/api_mqtt_module.c",
-      "source_sha256": "e20abc81c97170d7",
+      "source_sha256": "3b7231a1fd167187",
       "routes": [
         {
           "method": "GET",
@@ -604,12 +664,18 @@
     },
     "network": {
       "source": "Custom/Services/Web/api/api_network_module.c",
-      "source_sha256": "2b647749001ebeee",
+      "source_sha256": "7da11d2401897436",
       "routes": [
         {
           "method": "GET",
           "path": "/api/v1/system/network/status",
           "handler": "network_status_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/system/network/reconnect/cancel",
+          "handler": "network_reconnect_cancel_handler",
           "require_auth": true
         },
         {
@@ -904,7 +970,7 @@
     },
     "ota": {
       "source": "Custom/Services/Web/api/api_ota_module.c",
-      "source_sha256": "8a97bdaab6de8c61",
+      "source_sha256": "add3a578887f518b",
       "routes": [
         {
           "method": "POST",
@@ -952,7 +1018,7 @@
     },
     "preview": {
       "source": "Custom/Services/Web/api/api_preview_module.c",
-      "source_sha256": "688703e541c6fa4a",
+      "source_sha256": "5673ef0ce920ac94",
       "routes": [
         {
           "method": "GET",
@@ -1090,7 +1156,7 @@
     },
     "work_mode": {
       "source": "Custom/Services/Web/api/api_work_mode_module.c",
-      "source_sha256": "6b3fbd5e9dda6f50",
+      "source_sha256": "e3287c898b1076b1",
       "routes": [
         {
           "method": "GET",
@@ -1114,6 +1180,18 @@
           "method": "POST",
           "path": "/api/v1/work-mode/triggers",
           "handler": "work_mode_triggers_set_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/work-mode/timer-trigger",
+          "handler": "work_mode_timer_trigger_set_handler",
+          "require_auth": true
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/work-mode/remote-trigger",
+          "handler": "work_mode_remote_trigger_set_handler",
           "require_auth": true
         },
         {

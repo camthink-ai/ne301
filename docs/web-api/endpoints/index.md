@@ -6,16 +6,16 @@ title: API Endpoint Reference
 
 # API Endpoint Reference
 
-All **176** endpoints grouped by module. Data is extracted directly from
+All **189** endpoints grouped by module. Data is extracted directly from
 the route registration tables in the firmware source, so it always matches the
 code. Click a module to see methods, paths and auth requirements.
 
 | Module | Description | Endpoints |
 |--------|-------------|----------:|
 | [Authentication](./auth.md) | Device login and password management | 2 |
-| [Network Management](./network.md) | WiFi / cellular / PoE configuration and status | 49 |
-| [Device Management](./device.md) | Device info, time, logs and maintenance | 24 |
-| [Work Mode](./work_mode.md) | Device work mode and linkage policies | 9 |
+| [Network Management](./network.md) | WiFi / cellular / PoE configuration and status | 50 |
+| [Device Management](./device.md) | Device info, time, logs and maintenance | 34 |
+| [Work Mode](./work_mode.md) | Device work mode and linkage policies | 11 |
 | [Capture & Upload](./capture.md) | Capture tasks, upload queue and records | 7 |
 | [Live Preview](./preview.md) | Camera live preview control | 3 |
 | [ISP Tuning](./isp.md) | Image quality parameter get/set | 35 |

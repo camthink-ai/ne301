@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { useLingui } from '@lingui/react';
 import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
 import { NumberField } from '@/components/number-field';
 import TimePicker from '@/components/time-picker';
 import { Separator } from '@/components/ui/separator';
@@ -8,7 +9,17 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import Slider from '@/components/slider';
+import { Button } from '@/components/ui/button';
 import hardwareServiceApi, { type SetLightConfigReq } from '@/services/api/hardware-management';
+
+/* IR distance quick presets (user-confirmed values): nearer subjects need
+ * less IR to avoid over-exposure, farther ones more. */
+const IR_LIGHT_PRESETS = [
+   { key: '4m', value: 20 },
+   { key: '5_5m', value: 40 },
+   { key: '6_5m', value: 60 },
+   { key: '9m', value: 100 },
+] as const;
 
 export default function Light() {
    const { i18n } = useLingui();
@@ -29,7 +40,18 @@ export default function Light() {
    const lightConfigRef = useRef(lightConfig);
    const brightnessApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
    const [loading, setLoading] = useState(true);
-   const { getLightConfigReq, setLightConfigReq } = hardwareServiceApi;
+   const { getLightConfigReq, setLightConfigReq, getDayNightStatusReq } = hardwareServiceApi;
+   /* IR board: the light device is the IR lamp — the page reduces to an
+    * IR-intensity panel (the day/night task owns on/off; the schedule and
+    * mode fields live on the Day/Night page). Standard board: full page. */
+   const [isIrBoard, setIsIrBoard] = useState(false);
+   const [boardChecked, setBoardChecked] = useState(false);
+   useEffect(() => {
+      getDayNightStatusReq()
+         .then(st => setIsIrBoard(Boolean(st?.data?.configured)))
+         .catch(() => setIsIrBoard(false))
+         .finally(() => setBoardChecked(true));
+   }, []);
 
    useEffect(() => {
       lightConfigRef.current = lightConfig;
@@ -120,7 +142,74 @@ export default function Light() {
 
    return (
       <div>
-         {loading ? skeletonScreen() : (
+         {(loading || !boardChecked) ? skeletonScreen() : isIrBoard ? (
+            /* IR board: IR intensity only — day/night owns mode/schedule. */
+            <div className="flex flex-col gap-2 mt-4 bg-gray-100 p-4 rounded-lg">
+               <div className="flex justify-between">
+                  <Label>{i18n._('sys.hardware_management.connection_status')}</Label>
+                  <div className="flex items-center gap-2">
+                     <div className={`w-2 h-2 rounded-full ${lightConfig?.connected ? 'bg-green-500' : 'bg-gray-500'}`}></div>
+                     <p>{i18n._(`common.${lightConfig?.connected ? 'connected' : 'disconnected'}`)}</p>
+                  </div>
+               </div>
+               {lightConfig?.connected && (
+                  <>
+                     <Separator />
+                     <div className="flex justify-between">
+                        <Label>{i18n._('sys.hardware_management.ir_light')}</Label>
+                     </div>
+                     <Separator />
+                     {/* Distance quick presets - one click sets the IR
+                      * brightness for a typical subject distance (nearer
+                      * subjects need LESS IR to avoid over-exposure). */}
+                     <div className="flex justify-between gap-2 items-center">
+                        <Label>{i18n._('sys.hardware_management.light_presets')}</Label>
+                        <div className="flex flex-wrap gap-1 justify-end">
+                           {IR_LIGHT_PRESETS.map(preset => {
+                              const active = lightConfig.brightness_level === preset.value;
+                              return (
+                                 <Button
+                                   key={preset.key}
+                                   className="h-7 px-2 text-xs"
+                                   variant={active ? 'primary' : 'outline'}
+                                   onClick={() => {
+                                       setLightConfig({ ...lightConfig, brightness_level: preset.value });
+                                       handleSetLightBrightness(preset.value);
+                                    }}
+                                 >
+                                    {i18n._(`sys.hardware_management.light_preset_${preset.key}`)}
+                                 </Button>
+                              );
+                           })}
+                        </div>
+                     </div>
+                     <Separator />
+                     <div className="flex justify-between">
+                        <Label>{i18n._('sys.hardware_management.ir_light_intensity')}</Label>
+                        <div className="flex items-center gap-2">
+                           <Slider className="w-4xs md:w-2xs" value={lightConfig.brightness_level} onChange={value => setLightConfig({ ...lightConfig, brightness_level: value })} onChangeEnd={value => handleSetLightBrightness(value)} max={100} step={1} />
+                           <Input
+                             className="w-[65px]"
+                             type="number"
+                             value={lightConfig.brightness_level}
+                             min={0}
+                             max={100}
+                             step={1}
+                             onChange={(e) => {
+                                      const input = e.target as HTMLInputElement;
+                                      const n = Math.round(Number(input.value));
+                                      const clamped = Math.max(0, Math.min(100, Number.isFinite(n) ? n : 0));
+                                      input.value = String(clamped);
+                                      setLightConfig({ ...lightConfig, brightness_level: clamped });
+                                    }}
+                             onBlur={e => handleSetLightBrightness(Math.max(0, Math.min(100, Number.isNaN(Number((e.target as HTMLInputElement).value)) ? 0 : Number((e.target as HTMLInputElement).value))))}
+                           />
+                        </div>
+                     </div>
+                  </>
+               )}
+            </div>
+         ) : (
             <div className="flex flex-col gap-2 mt-4 bg-gray-100 p-4 rounded-lg">
                <div className="flex justify-between">
                   <Label>{i18n._('sys.hardware_management.connection_status')}</Label>

@@ -589,9 +589,21 @@ void pwr_enter_stop2(uint32_t wakeup_flags, uint32_t switch_bits, pwr_rtc_wakeup
         }
     }
 
+    /* Ensure residual DBG_STOP from SWD/ST-Link cannot keep HCLK running in STOP2 */
+    __HAL_RCC_DBGMCU_CLK_ENABLE();
+    HAL_DBGMCU_DisableDBGStopMode();
+    __HAL_RCC_DBGMCU_CLK_DISABLE();
+
     do {
         global_wakeup_flags = 0;
+        __HAL_PWR_CLEAR_FLAG(PWR_FLAG_STOP2);
+        /* Stop SysTick and clear any pending SysTick exception before WFI */
+        CLEAR_BIT(SysTick->CTRL, SysTick_CTRL_TICKINT_Msk | SysTick_CTRL_ENABLE_Msk);
+        SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+        __DSB();
+        __ISB();
         HAL_PWREx_EnterSTOP2Mode(PWR_STOPENTRY_WFI);
+        SET_BIT(SysTick->CTRL, SysTick_CTRL_TICKINT_Msk | SysTick_CTRL_ENABLE_Msk);
         
         SYSCLKConfig_STOP();
         TIM6_Delay_Init();
@@ -629,7 +641,7 @@ void pwr_enter_stop2(uint32_t wakeup_flags, uint32_t switch_bits, pwr_rtc_wakeup
         HAL_NVIC_DisableIRQ(PIR_TRIGGER_EXTI_IRQn);
         GPIO_InitStruct.Pin = PIR_TRIGGER_Pin;
         GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-        GPIO_InitStruct.Pull = GPIO_NOPULL;
+        GPIO_InitStruct.Pull = GPIO_PULLDOWN; /* restore awake default weak pull-down */
         HAL_GPIO_DeInit(PIR_TRIGGER_GPIO_Port, GPIO_InitStruct.Pin);
         HAL_GPIO_Init(PIR_TRIGGER_GPIO_Port, &GPIO_InitStruct);
     }

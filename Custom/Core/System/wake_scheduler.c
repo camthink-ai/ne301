@@ -152,14 +152,19 @@ static uint32_t next_scheduled_interval(uint32_t start_time_sec,
 static aicam_bool_t interval_lattice_params(const timer_trigger_config_t *tc,
                                             uint32_t *start_sec, uint32_t *end_sec)
 {
+    /* Shared lattice; floor to whole minutes (:00) for both modes. */
     if (tc->interval_mode == AICAM_TIMER_INTERVAL_MODE_SCHEDULED) {
-        *start_sec = tc->start_time;
-        *end_sec = tc->end_time;
+        *start_sec = tc->start_time - (tc->start_time % 60u);
+        *end_sec = tc->end_time - (tc->end_time % 60u);
         return AICAM_TRUE;
     }
     if (tc->anchor_time == 0) return AICAM_FALSE;
-    *start_sec = tc->anchor_time;
-    *end_sec = *start_sec;
+    /* Midnight is stored as 86400 so 0 can stay the "unstamped" sentinel. */
+    {
+        uint32_t a = tc->anchor_time % 86400u;
+        *start_sec = a - (a % 60u);
+        *end_sec = *start_sec;
+    }
     return AICAM_TRUE;
 }
 

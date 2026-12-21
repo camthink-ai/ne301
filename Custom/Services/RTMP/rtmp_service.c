@@ -1137,13 +1137,18 @@ aicam_result_t rtmp_service_stop_stream(void)
             osSemaphoreRelease(g_rtmp_ctx.send_queue.sem_data);
         }
         
-        // Wait for task to exit (max 500ms)
-        for (int i = 0; i < 50; i++) {
+        // Wait for task to exit cooperatively (max 3000ms)
+        aicam_bool_t exited = AICAM_FALSE;
+        for (int i = 0; i < 300; i++) {
             osThreadState_t state = osThreadGetState(task);
-            if (state == osThreadTerminated || state == osThreadError) {
+            if (state == osThreadTerminated || state == osThreadInactive || state == osThreadError) {
+                exited = AICAM_TRUE;
                 break;
             }
             osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("RTMP send task did not exit within 3000ms, force-terminating");
         }
         osThreadTerminate(task);
         g_rtmp_ctx.send_task_handle = NULL;

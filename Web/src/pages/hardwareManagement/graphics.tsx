@@ -9,9 +9,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/tooltip';
 // import Slider from '@/components/slider'; // ISP group (temporarily disabled)
 import { useSystemInfo } from '@/store/systemInfo';
 import deviceTool from '@/services/api/deviceTool';
-import H264Player from '@/lib/MSE/h264Player';
-import Loading from '@/components/loading';
-import hardwareManagement from '@/services/api/hardware-management';
+import hardwareManagement, {
+  ISP_MODE_DAY,
+  ISP_MODE_INDOOR,
+  ISP_MODE_NIGHT,
+  ISP_MODE_AUTO,
+  ISP_MODE_CUSTOM,
+  type DayNightConfig,
+  type DayNightScene,
+  type SetHardwareInfoReq,
+} from '@/services/api/hardware-management';
+import DayNightLogicConfig from './day-night-auto';
 import SvgIcon from '@/components/svg-icon';
 import { Input } from '@/components/ui/input';
 import {
@@ -29,6 +37,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { getWebSocketUrl, downloadFile } from '@/utils';
+import Player from '@/pages/deviceTool/player';
+import type H264Player from '@/lib/MSE/h264Player';
 import { toast } from 'sonner';
 
 export default function Graphics() {
@@ -39,19 +49,36 @@ export default function Graphics() {
     setHardwareInfoReq,
     getIspProfileExportReq,
     postIspProfileImportReq,
+    getDayNightStatusReq,
+    getDayNightConfigReq,
+    setDayNightConfigReq,
   } = hardwareManagement;
-  const { toggleAiReq, startVideoStreamReq, stopVideoStreamReq } = deviceTool;
+  const { toggleAiReq } = deviceTool;
   const [connectionStatus, setConnectionStatus] = useState('');
   const [brightness, setBrightness] = useState(0);
   const [contrast, setContrast] = useState(0);
   const [flipHorizontal, setFlipHorizontal] = useState(false);
   const [flipVertical, setFlipVertical] = useState(false);
+  /* Motion-blur suppression: ON = AE exposure cap 10ms (live + persisted via
+   * image config exposure_cap_us), OFF = sensor default. */
+  const [antiBlur, setAntiBlur] = useState(false);
   const [aec, setAec] = useState(0);
   const [cameraSectionOpen, setCameraSectionOpen] = useState(true);
-  const ISP_MODE_CUSTOM = 255;
+  /* IR board (day/night-capable): the ISP selector becomes the day/night
+   * SWITCH LOGIC selector (always day / always night / custom time window /
+   * adaptive by ambient light). Standard board keeps the ISP mode selector
+   * (outdoor/indoor/custom). */
+  const [isIrBoard, setIsIrBoard] = useState(false);
   const [ispMode, setIspMode] = useState(0);
-  const [grayscale, setGrayscale] = useState(false);
+  /* IR-board switch logic, derived from the day/night config:
+   * day / night / schedule (auto+time) / adaptive (auto+light) */
+  const [dnLogic, setDnLogic] = useState<'day' | 'night' | 'schedule' | 'adaptive'>('day');
+  /* IR-board daytime IQ scene (outdoor / indoor): the day profile used by
+   * "day" and by the automatic logics while in daytime. Kept (not reset) when
+   * the logic is "night" - the row is just not rendered then. */
+  const [dayScene, setDayScene] = useState<DayNightScene>('outdoor');
   const ispImportInputRef = useRef<HTMLInputElement>(null);
+  const previewPlayerRef = useRef<H264Player | null>(null);
   const [luxRefDialogOpen, setLuxRefDialogOpen] = useState(false);
   const [luxRefForm, setLuxRefForm] = useState({
     calibFactor: 0,
@@ -75,10 +102,7 @@ export default function Graphics() {
   // const [ispEstimatedLux, setIspEstimatedLux] = useState<number | null>(null);
   // const [ispManualSensorGain, setIspManualSensorGain] = useState(0);
   // const [ispManualExposureTime, setIspManualExposureTime] = useState(0);
-  const playerRef = useRef<HTMLVideoElement>(null);
-  const [playerLoading, setPlayerLoading] = useState(false);
   const [loading, setLoading] = useState(false);
-  let playerRender: H264Player | null = null;
   // ----------Skeleton screen
   const skeletonScreen = () => (
     <div className="flex flex-col gap-2 w-full">
@@ -110,32 +134,14 @@ export default function Graphics() {
   // auto-reconnect keep running (and keep replacing other connections) until
   // the tab is closed. `cancelled` is re-checked after every await for the
   // same reason.
+  /* AI off while tuning image parameters (the page's purpose); the shared
+   * Player owns the stream start/stop and the MSE lifecycle - the previous
+   * hand-rolled H264Player instance here decoded in periodic bursts
+   * (buffer dropped to ~0.2 s, playback stalled ~200 ms every ~2 s) while
+   * the same browser played the device-tool Player smoothly. */
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      initData();
-      await toggleAiReq({ ai_enabled: false });
-      try {
-        setPlayerLoading(true);
-        await startVideoStreamReq();
-        if (cancelled || !playerRef.current) return;
-        const video = playerRef.current;
-        const player = new H264Player(() => {});
-        playerRender = player;
-        player.initPlayer(video);
-        player.start(getWebSocketUrl());
-      } catch (error) {
-        console.error(error);
-      } finally {
-        setPlayerLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      playerRender?.destroy();
-      playerRender = null;
-      stopVideoStreamReq();
-    };
+    initData();
+    toggleAiReq({ ai_enabled: false }).catch(() => { /* fire-and-forget */ });
   }, []);
 
   // Connection label only - cheap, never touches the stream.
@@ -151,13 +157,33 @@ export default function Graphics() {
       setContrast(res.data.contrast);
       setFlipHorizontal(res.data.horizontal_flip);
       setFlipVertical(res.data.vertical_flip);
+      setAntiBlur(
+        typeof res.data.exposure_cap_us === 'number' && res.data.exposure_cap_us > 0
+      );
       setAec(res.data.aec);
       if (typeof res.data.isp_mode === 'number') {
         setIspMode(res.data.isp_mode);
       }
-      if (typeof res.data.grayscale === 'boolean') {
-        setGrayscale(res.data.grayscale);
-      }
+      /* Board variant probe: the day/night status reports configured=true only
+       * on IR boards (the endpoint is readable on all boards). Fire-and-forget
+       * on purpose: awaiting it would extend `loading`, which gates the
+       * <video> element the stream effect needs (see below).
+       * On IR boards also derive the current switch logic from the config
+       * (mode + auto_source; non-time sources map to "adaptive"). */
+      getDayNightStatusReq()
+        .then(st => {
+          const ir = Boolean(st?.data?.configured);
+          setIsIrBoard(ir);
+          if (!ir) return;
+          return getDayNightConfigReq().then(cfg => {
+            const d = cfg.data;
+            setDayScene(d?.day_scene === 'indoor' ? 'indoor' : 'outdoor');
+            if (d?.mode === 'night') setDnLogic('night');
+            else if (d?.mode === 'auto') setDnLogic(d.auto_source === 'time' ? 'schedule' : 'adaptive');
+            else setDnLogic('day');
+          });
+        })
+        .catch(() => setIsIrBoard(false));
       // TODO: when ISP APIs are wired, hydrate ISP exposure state from /api/v1/isp/aec, /aec/manual, /sensor_delay, /statistics, etc.
     } catch (error) {
       console.error(error);
@@ -177,7 +203,6 @@ export default function Graphics() {
       vertical_flip: boolean;
       aec: number;
       isp_mode: number;
-      grayscale: boolean;
     }> = {}
   ) => ({
     brightness: overrides.brightness ?? brightness,
@@ -186,7 +211,6 @@ export default function Graphics() {
     vertical_flip: overrides.vertical_flip ?? flipVertical,
     aec: overrides.aec ?? aec,
     isp_mode: overrides.isp_mode ?? ispMode,
-    grayscale: overrides.grayscale ?? grayscale,
   });
 
   const handleSetHardwareInfo = async (type: string, value: number) => {
@@ -237,6 +261,20 @@ export default function Graphics() {
     }
   };
 
+  const handleAntiBlurChange = async (on: boolean) => {
+    setAntiBlur(on);
+    try {
+      await setHardwareInfoReq({
+        exposure_cap_us: on ? 10000 : 0,
+      } as SetHardwareInfoReq);
+      toast.success(i18n._('sys.hardware_management.anti_blur_applied'));
+    } catch (error) {
+      console.error('handleAntiBlurChange', error);
+      setAntiBlur(!on);
+      toast.error('Save failed');
+    }
+  };
+
   // const handleIspExposureModeChange = (auto: boolean) => {
   //   setIspExposureModeAuto(auto);
   // };
@@ -261,20 +299,12 @@ export default function Graphics() {
           {connectionStatus === 'connected' && (
             <>
               <Separator />
-              <div className="flex justify-between relative bg-black">
-                <video
-                  ref={playerRef as React.Ref<HTMLVideoElement>}
-                  id="player"
-                  className="w-full aspect-video"
-                  muted
-                  playsInline
-                  disableRemotePlayback
+              <div className="relative bg-black">
+                <Player
+                  videoUrl={getWebSocketUrl()}
+                  videoRendererInstance={previewPlayerRef}
+                  showToolbar={false}
                 />
-                {playerLoading && (
-                  <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
-                    <Loading placeholder="Loading..." />
-                  </div>
-                )}
               </div>
               {loading ? (
                 skeletonScreen()
@@ -328,9 +358,37 @@ export default function Graphics() {
                           />
                         </div>
                         <Separator />
+                        {/* Motion-blur suppression (AE exposure cap 10ms) */}
+                        <div className="flex items-center justify-between">
+                          <Label className="inline-flex min-w-0 shrink-0 items-center gap-1 text-sm text-text-primary">
+                            {i18n._('sys.hardware_management.anti_blur')}
+                            <Tooltip mbEnhance>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  className="inline-flex size-4 shrink-0 items-center justify-center text-gray-500"
+                                  aria-label={i18n._('common.tip')}
+                                >
+                                  <SvgIcon className="size-4 text-gray-500" icon="info" />
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent className="max-w-80 text-pretty">
+                                <p>{i18n._('sys.hardware_management.anti_blur_tip')}</p>
+                              </TooltipContent>
+                            </Tooltip>
+                          </Label>
+                          <Switch checked={antiBlur} onCheckedChange={handleAntiBlurChange} />
+                        </div>
+                        <Separator />
                         <div className="flex justify-between gap-4 items-center">
                           <div className="flex min-w-0  items-center gap-2 shrink-0">
-                            <Label className="shrink-0">{i18n._('sys.hardware_management.isp_mode')}</Label>
+                            <Label className="shrink-0">
+                              {i18n._(
+                                isIrBoard
+                                  ? 'sys.hardware_management.dn_switch_logic'
+                                  : 'sys.hardware_management.isp_mode'
+                              )}
+                            </Label>
                             <Tooltip mbEnhance>
                               <TooltipTrigger>
                                 <div className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-gray-500">
@@ -344,13 +402,68 @@ export default function Graphics() {
                                 <div>
                                   <p>
                                     {i18n._(
-                                      'sys.hardware_management.isp_mode_hint'
+                                      isIrBoard
+                                        ? 'sys.hardware_management.dn_switch_logic_note'
+                                        : 'sys.hardware_management.isp_mode_hint'
                                     )}
                                   </p>
                                 </div>
                               </TooltipContent>
                             </Tooltip>
                           </div>
+                          {isIrBoard ? (
+                            <Select
+                              value={dnLogic}
+                              onValueChange={async v => {
+                                const next = v as 'day' | 'night' | 'schedule' | 'adaptive';
+                                /* The day/night API applies the mode end-to-end
+                                 * (isp_mode + IR-CUT + IR light + IQ hot-swap)
+                                 * and persists it — no separate image-config
+                                 * post needed here. */
+                                const payload: Partial<DayNightConfig> =                                  next === 'day' ? { mode: 'day' }
+                                  : next === 'night' ? { mode: 'night' }
+                                  : next === 'schedule'
+                                    ? { mode: 'auto', auto_source: 'time' }
+                                    : { mode: 'auto', auto_source: 'light_sensor' };
+                                try {
+                                  await setDayNightConfigReq(payload);
+                                  setDnLogic(next);
+                                  setIspMode(
+                                    next === 'day'
+                                      ? dayScene === 'indoor'
+                                        ? ISP_MODE_INDOOR
+                                        : ISP_MODE_DAY
+                                      : next === 'night'
+                                        ? ISP_MODE_NIGHT
+                                        : ISP_MODE_AUTO
+                                  );
+                                  toast.success(
+                                    i18n._('sys.hardware_management.isp_mode_applied_toast')
+                                  );
+                                } catch (error) {
+                                  console.error(error);
+                                }
+                              }}
+                            >
+                              <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 w-fit min-w-0">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="day">
+                                  {i18n._('sys.hardware_management.dn_logic_day')}
+                                </SelectItem>
+                                <SelectItem value="night">
+                                  {i18n._('sys.hardware_management.dn_logic_night')}
+                                </SelectItem>
+                                <SelectItem value="schedule">
+                                  {i18n._('sys.hardware_management.dn_logic_schedule')}
+                                </SelectItem>
+                                <SelectItem value="adaptive">
+                                  {i18n._('sys.hardware_management.dn_logic_adaptive')}
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          ) : (
                           <Select
                             value={String(ispMode)}
                             onValueChange={async v => {
@@ -374,25 +487,28 @@ export default function Graphics() {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="0">
-                                {i18n._(
-                                  'sys.hardware_management.isp_mode_outdoor'
-                                )}
-                              </SelectItem>
-                              <SelectItem value="1">
-                                {i18n._(
-                                  'sys.hardware_management.isp_mode_indoor'
-                                )}
-                              </SelectItem>
-                              <SelectItem value="255">
-                                {i18n._(
-                                  'sys.hardware_management.isp_mode_custom'
-                                )}
-                              </SelectItem>
+                                  <>
+                                    <SelectItem value="0">
+                                      {i18n._(
+                                        'sys.hardware_management.isp_mode_outdoor'
+                                      )}
+                                    </SelectItem>
+                                    <SelectItem value="1">
+                                      {i18n._(
+                                        'sys.hardware_management.isp_mode_indoor'
+                                      )}
+                                    </SelectItem>
+                                    <SelectItem value={String(ISP_MODE_CUSTOM)}>
+                                      {i18n._(
+                                        'sys.hardware_management.isp_mode_custom'
+                                      )}
+                                    </SelectItem>
+                                  </>
                             </SelectContent>
                           </Select>
+                          )}
                         </div>
-                        {ispMode === ISP_MODE_CUSTOM && (
+                        {!isIrBoard && ispMode === ISP_MODE_CUSTOM && (
                           <>
                             <Separator />
                             <div className="flex flex-wrap gap-2 justify-end">
@@ -469,52 +585,88 @@ export default function Graphics() {
                             </div>
                           </>
                         )}
-                        <Separator />
-                        <div className="flex justify-between gap-4 items-center">
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <Label className="shrink-0">
-                              {i18n._('sys.hardware_management.grayscale')}
-                            </Label>
-                            <Tooltip mbEnhance>
-                              <TooltipTrigger>
-                                <div className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-gray-500">
-                                  <SvgIcon
-                                    className="h-4 w-4 text-gray-500"
-                                    icon="info"
-                                  />
-                                </div>
-                              </TooltipTrigger>
-                              <TooltipContent className="max-w-80 text-pretty">
-                                <div>
-                                  <p>
+                        {/* IR-board daytime IQ scene. Only rendered while a
+                          * day profile is in use (hidden for "night"; the
+                          * stored value is kept so switching back keeps it).
+                          * One POST covers every logic: a manual day mode
+                          * follows the scene, AUTO swaps the profile while
+                          * in daytime and remembers it otherwise. */}
+                        {isIrBoard && dnLogic !== 'night' && (
+                          <>
+                            <Separator />
+                            <div className="flex justify-between gap-4 items-center">
+                              <div className="flex min-w-0  items-center gap-2 shrink-0">
+                                <Label className="shrink-0">
+                                  {i18n._('sys.hardware_management.dn_day_scene')}
+                                </Label>
+                                <Tooltip mbEnhance>
+                                  <TooltipTrigger>
+                                    <div className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-gray-500">
+                                      <SvgIcon
+                                        className="h-4 w-4 text-gray-500"
+                                        icon="info"
+                                      />
+                                    </div>
+                                  </TooltipTrigger>
+                                  <TooltipContent className="max-w-80 text-pretty">
+                                    <p>
+                                      {i18n._(
+                                        'sys.hardware_management.dn_day_scene_hint'
+                                      )}
+                                    </p>
+                                  </TooltipContent>
+                                </Tooltip>
+                              </div>
+                              <Select
+                                value={dayScene}
+                                onValueChange={async v => {
+                                  const next = v as DayNightScene;
+                                  const prev = dayScene;
+                                  setDayScene(next);
+                                  try {
+                                    await setDayNightConfigReq({
+                                      day_scene: next,
+                                    });
+                                    if (dnLogic === 'day') {
+                                      setIspMode(
+                                        next === 'indoor'
+                                          ? ISP_MODE_INDOOR
+                                          : ISP_MODE_DAY
+                                      );
+                                    }
+                                    toast.success(
+                                      i18n._(
+                                        'sys.hardware_management.isp_mode_applied_toast'
+                                      )
+                                    );
+                                  } catch (error) {
+                                    setDayScene(prev);
+                                    console.error(error);
+                                  }
+                                }}
+                              >
+                                <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 w-fit min-w-0">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="outdoor">
                                     {i18n._(
-                                      'sys.hardware_management.grayscale_hint'
+                                      'sys.hardware_management.dn_day_scene_outdoor'
                                     )}
-                                  </p>
-                                </div>
-                              </TooltipContent>
-                            </Tooltip>
-                          </div>
-                          <Switch
-                            checked={grayscale}
-                            onCheckedChange={async checked => {
-                              setGrayscale(checked);
-                              try {
-                                await setHardwareInfoReq(
-                                  buildImageConfigRequest({ grayscale: checked })
-                                );
-                                toast.success(
-                                  i18n._(
-                                    'sys.hardware_management.grayscale_applied_hint'
-                                  )
-                                );
-                              } catch (error) {
-                                console.error(error);
-                                setGrayscale(!checked);
-                              }
-                            }}
-                          />
-                        </div>
+                                  </SelectItem>
+                                  <SelectItem value="indoor">
+                                    {i18n._(
+                                      'sys.hardware_management.dn_day_scene_indoor'
+                                    )}
+                                  </SelectItem>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          </>
+                        )}
+                        {isIrBoard && (dnLogic === 'schedule' || dnLogic === 'adaptive') && (
+                          <DayNightLogicConfig key={dnLogic} logic={dnLogic} />
+                        )}
                       </div>
                     )}
                   </div>

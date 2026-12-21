@@ -15,6 +15,7 @@ import { toast } from 'sonner';
 import SvgIcon from "@/components/svg-icon";
 import { Textarea } from "@/components/ui/textarea";
 import Loading from "@/components/loading";
+import NetworkAutoReconnectBanner from '@/components/network-auto-reconnect-banner';
 import { useCommunicationData } from '@/store/communicationData';
 
 type ErrorType = {
@@ -34,9 +35,11 @@ export default function CellularNetworkPage() {
     const [isLoading, setIsLoading] = useState(false);
     const [cellularStatus, setCellularStatus] = useState<any>(null);
     const [connectLoading, setConnectLoading] = useState(false);
+    const [autoReconnecting, setAutoReconnecting] = useState(false);
+    const [cancellingReconnect, setCancellingReconnect] = useState(false);
     const { getCommunicationData } = useCommunicationData();
     const [saveLoading, setSaveLoading] = useState(false);
-    const { getCellularStatusReq, saveCellularReq, getCellularInfoReq, connectCellularReq, atCmdCellularReq, disconnectCellularReq, refreshCellularReq } = systemSettings;
+    const { getCellularStatusReq, saveCellularReq, getCellularInfoReq, connectCellularReq, atCmdCellularReq, disconnectCellularReq, refreshCellularReq, cancelAutoReconnectReq } = systemSettings;
     const [autoCheck, setAutoCheck] = useState(false);
     const [atCommandLoading, setAtCommandLoading] = useState(false);
     const [atCommandsResponse, setAtCommandsResponse] = useState<string>('');
@@ -136,6 +139,7 @@ export default function CellularNetworkPage() {
                 authentication: res.data.settings.authentication.toString(),
                 imei: res.data.imei,
             }));
+            setAutoReconnecting(!!res.data.auto_reconnecting);
             setSaveCellularData(() => ({
                 ...res.data.settings,
                 authentication: Number(res.data.settings.authentication),
@@ -170,6 +174,10 @@ export default function CellularNetworkPage() {
     }
     const connectCellular = async () => {
         try {
+            if (autoReconnecting) {
+                toast.message(i18n._('sys.system_management.auto_reconnect_busy'));
+                return;
+            }
             const isValidate = validateCellularConfig();
             if (!isValidate) {
                 return;
@@ -202,6 +210,37 @@ export default function CellularNetworkPage() {
     useEffect(() => {
         getCellularStatus();
     }, []);
+
+    useEffect(() => {
+        if (!autoReconnecting) return undefined;
+        const id = window.setInterval(() => {
+            getCellularStatusReq()
+                .then((res) => {
+                    setCellularStatus((prev: any) => ({
+                        ...prev,
+                        ...res.data,
+                        authentication: res.data.settings?.authentication?.toString?.() ?? prev?.authentication,
+                        imei: res.data.imei,
+                    }));
+                    setAutoReconnecting(!!res.data.auto_reconnecting);
+                })
+                .catch(() => { /* keep banner */ });
+        }, 5000);
+        return () => window.clearInterval(id);
+    }, [autoReconnecting]);
+
+    const handleCancelAutoReconnect = async () => {
+        try {
+            setCancellingReconnect(true);
+            await cancelAutoReconnectReq({ type: 'cellular' });
+            setAutoReconnecting(false);
+            await getCellularStatus();
+        } catch (error) {
+            console.error('cancelAutoReconnect', error);
+        } finally {
+            setCancellingReconnect(false);
+        }
+    };
 
     const [detailsOpen, setDetailsOpen] = useState(false);
     const [detailsLoading, setDetailsLoading] = useState(false);
@@ -302,6 +341,11 @@ export default function CellularNetworkPage() {
             {isLoading && <CommunicationSkeleton />}
             {!isLoading && (
                 <div>
+                    <NetworkAutoReconnectBanner
+                      active={autoReconnecting}
+                      cancelling={cancellingReconnect}
+                      onCancel={handleCancelAutoReconnect}
+                    />
                     {cellularStatus?.status === 'Connected' && (
                         <div className="mb-4">
                             <p className="text-sm font-bold mb-2">{i18n._('sys.system_management.cellular_network')}</p>

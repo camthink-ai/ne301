@@ -16,7 +16,6 @@
 #include "mm_halow_netif.h"
 #include "w5500_netif.h"
 #include "eg912u_gl_netif.h"
-#include "usb_ecm_netif.h"
 #include "cat1.h"
 #include "ms_modem.h"
 #include "drtc.h"
@@ -27,9 +26,18 @@
 #include "aws_capture.h"
 #include "icmp_client.h"
 #include "netif_manager.h"
+#include "usb_rndis_netif.h"
+#include "usb_cherry.h"
 #include "wifi.h"
 #include "sl_rsi_ble.h"
 #include "rtmp_push_test.h"
+#include "json_config_mgr.h"
+
+/* nm_sntp_apply_config() takes rows sized NM_SNTP_SERVER_NAME_MAX_LEN; the
+ * persisted config passes its own rows straight through, so both macros must
+ * agree — catch a drift at compile time, not with a torn string at runtime. */
+_Static_assert(NTP_SERVER_NAME_MAX_LEN == NM_SNTP_SERVER_NAME_MAX_LEN,
+               "NTP_SERVER_NAME_MAX_LEN and NM_SNTP_SERVER_NAME_MAX_LEN must match");
 
 static ip_addr_t default_dns_server[DNS_MAX_SERVERS] = {
     IPADDR4_INIT(NETIF_DEFAULT_DNS_SERVER1),
@@ -42,11 +50,88 @@ static const ip_addr_t boot_dns_server[DNS_MAX_SERVERS] = {
     IPADDR4_INIT(NETIF_DEFAULT_DNS_SERVER1),
     IPADDR4_INIT(NETIF_DEFAULT_DNS_SERVER2),
 };
-static const char *default_sntp_server[SNTP_MAX_SERVERS] = {
+/* Runtime NTP server table. lwIP sntp_setservername() stores the pointer
+ * WITHOUT copying the string, so every name handed to it must live here for
+ * the lifetime of the SNTP module — stack or caller buffers are forbidden.
+ * Primed with the compiled defaults; overwritten at boot / via the web API
+ * from the persisted ntp_config_persist_t. */
+static char sntp_server_names[SNTP_MAX_SERVERS][NTP_SERVER_NAME_MAX_LEN] = {
     "time.windows.com",
     "pool.ntp.org",
     "time1.google.com",
+    "",
 };
+
+/* ==================== SNTP runtime control ==================== */
+
+/**
+ * @brief Apply an NTP configuration to the lwIP SNTP client at runtime.
+ *        Stops SNTP, re-points the server table, and (re)starts polling when
+ *        enabled — sntp_init() fires one request immediately, so an "enable"
+ *        or a server change also triggers a fresh sync attempt.
+ * @param servers Array of server name strings (NULL entries / empty strings
+ *                are skipped), may be NULL when count is 0
+ * @param count Number of entries in servers (0..SNTP_MAX_SERVERS)
+ * @param enable AICAM_TRUE to run the SNTP client, AICAM_FALSE to keep it stopped
+ * @return 0 on success (count clamped to SNTP_MAX_SERVERS is not an error)
+ */
+int nm_sntp_apply_config(const char servers[][NM_SNTP_SERVER_NAME_MAX_LEN], uint8_t count, int enable)
+{
+    if (count > SNTP_MAX_SERVERS) count = SNTP_MAX_SERVERS;
+    if (count > 0 && servers == NULL) return -1;
+
+    /* Copy into the persistent table first: setservername() below hands lwIP
+     * pointers into sntp_server_names[]. */
+    for (int i = 0; i < SNTP_MAX_SERVERS; i++) {
+        if (i < count && servers[i][0] != '\0') {
+            strncpy(sntp_server_names[i], servers[i], sizeof(sntp_server_names[i]) - 1);
+            sntp_server_names[i][sizeof(sntp_server_names[i]) - 1] = '\0';
+        } else {
+            sntp_server_names[i][0] = '\0';
+        }
+    }
+
+    /* sntp_stop() is idempotent (safe when not running). Server names survive
+     * a stop inside lwIP, so unused slots must be cleared explicitly. */
+    LOCK_TCPIP_CORE();
+    sntp_stop();
+    if (enable) {
+        for (int i = 0; i < SNTP_MAX_SERVERS; i++) {
+            if (sntp_server_names[i][0] != '\0') {
+                sntp_setservername(i, sntp_server_names[i]);
+            } else {
+                sntp_setservername(i, NULL);
+            }
+        }
+        sntp_init();
+    }
+    UNLOCK_TCPIP_CORE();
+
+    LOG_DRV_INFO("SNTP %s, %u server(s)", enable ? "started" : "stopped", count);
+    return 0;
+}
+
+/**
+ * @brief Whether the lwIP SNTP client is currently running
+ */
+int nm_sntp_is_running(void)
+{
+    return sntp_enabled() ? 1 : 0;
+}
+
+/* Boot-time / re-apply helper: pull the persisted config and push it into
+ * the SNTP client. Falls back to the compiled defaults when the config
+ * manager is not available yet. */
+static void sntp_apply_persisted_config(void)
+{
+    ntp_config_persist_t ntp_cfg;
+    if (json_config_get_ntp_config(&ntp_cfg) == AICAM_OK && ntp_cfg.server_count > 0) {
+        nm_sntp_apply_config(ntp_cfg.servers, ntp_cfg.server_count, ntp_cfg.enable);
+    } else {
+        /* Defaults: the three compiled-in servers (slots 0..2). */
+        nm_sntp_apply_config(sntp_server_names, 3, AICAM_TRUE);
+    }
+}
 static const char *default_if_name = NETIF_DEFAULT_NETIF_NAME;
 // static device_t *if_manager_dev = NULL;
 const osThreadAttr_t ifTask_attributes = {
@@ -70,12 +155,11 @@ static const if_name_type_t if_name_type_list[] = {
 #if NETIF_4G_CAT1_IS_ENABLE
     {NETIF_NAME_4G_CAT1, NETIF_TYPE_4G},
 #endif
-#if NETIF_USB_ECM_IS_ENABLE
-#if NETIF_USB_ECM_IS_CAT1_MODULE
-    {NETIF_NAME_USB_ECM, NETIF_TYPE_4G},
-#else
-    {NETIF_NAME_USB_ECM, NETIF_TYPE_ETH},
+#if NETIF_USB_RNDIS_IS_ENABLE
+    {NETIF_NAME_USB_RNDIS, NETIF_TYPE_4G},
 #endif
+#if NETIF_USB_DEV_IS_ENABLE
+    {NETIF_NAME_USB_DEV, NETIF_TYPE_ETH},
 #endif
 #if NETIF_ETH_WAN_IS_ENABLE
     {NETIF_NAME_ETH_WAN, NETIF_TYPE_ETH},
@@ -183,6 +267,150 @@ void nm_report_ap_client_event(netif_ap_client_event_t event, const uint8_t mac_
     for (int i = 0; i < NM_AP_CLIENT_EVT_SUBSCRIBER_MAX; i++) {
         if (snapshot[i] != NULL) {
             snapshot[i](event, mac_addr);
+        }
+    }
+}
+
+/* ==================== Generic Netif Event Subscription ==================== */
+
+#define NM_EVT_SUBSCRIBER_MAX  8
+
+typedef struct {
+    netif_event_cb_t cb;
+    void *user_ctx;
+} netif_event_subscriber_t;
+
+static netif_event_subscriber_t netif_event_cbs[NM_EVT_SUBSCRIBER_MAX];
+
+/* Controlled DOWN/UNINIT in progress, per netif. A driver's own stop path
+ * reports LINK_DOWN while the command is still running (USB class
+ * disconnect, PPP drop) — BEFORE the IF_DOWN that netif_manager_ctrl()
+ * reports on completion. That early LINK_DOWN reached the service as an
+ * UNEXPECTED link loss and armed its auto-reconnect; the attempt queued on
+ * the driver and ran right after the command, re-initialising an interface
+ * the user had just taken down ("ifconfig ue deinit" -> "Auto reconnect: ue"
+ * -> "ue up"). LINK_DOWN for a netif being stopped on purpose is therefore
+ * dropped here: the trailing IF_DOWN carries the intent. Names are copied —
+ * callers pass transient buffers (CLI argv). */
+#define NM_STOPPING_IF_MAX 4
+static char s_nm_stopping_if[NM_STOPPING_IF_MAX][8];
+
+static bool nm_if_stop_in_progress(const char *if_name) /* caller holds netif_manager_mutex */
+{
+    for (int i = 0; i < NM_STOPPING_IF_MAX; i++) {
+        if (s_nm_stopping_if[i][0] != '\0' && strcmp(s_nm_stopping_if[i], if_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void nm_if_stop_mark(const char *if_name)
+{
+    if (netif_manager_mutex == NULL || if_name == NULL) return;
+
+    osMutexAcquire(netif_manager_mutex, osWaitForever);
+    if (!nm_if_stop_in_progress(if_name)) {
+        for (int i = 0; i < NM_STOPPING_IF_MAX; i++) {
+            if (s_nm_stopping_if[i][0] == '\0') {
+                strncpy(s_nm_stopping_if[i], if_name, sizeof(s_nm_stopping_if[i]) - 1);
+                s_nm_stopping_if[i][sizeof(s_nm_stopping_if[i]) - 1] = '\0';
+                break;
+            }
+        }
+    }
+    osMutexRelease(netif_manager_mutex);
+}
+
+static void nm_if_stop_unmark(const char *if_name)
+{
+    if (netif_manager_mutex == NULL || if_name == NULL) return;
+
+    osMutexAcquire(netif_manager_mutex, osWaitForever);
+    for (int i = 0; i < NM_STOPPING_IF_MAX; i++) {
+        if (s_nm_stopping_if[i][0] != '\0' && strcmp(s_nm_stopping_if[i], if_name) == 0) {
+            s_nm_stopping_if[i][0] = '\0';
+        }
+    }
+    osMutexRelease(netif_manager_mutex);
+}
+
+int nm_subscribe_netif_event(netif_event_cb_t cb, void *user_ctx)
+{
+    if (cb == NULL) return AICAM_ERROR_INVALID_PARAM;
+    if (netif_manager_mutex == NULL) return AICAM_ERROR_NOT_INITIALIZED;
+
+    osMutexAcquire(netif_manager_mutex, osWaitForever);
+    for (int i = 0; i < NM_EVT_SUBSCRIBER_MAX; i++) {
+        if (netif_event_cbs[i].cb == cb) {
+            netif_event_cbs[i].user_ctx = user_ctx;  /* refresh ctx */
+            osMutexRelease(netif_manager_mutex);
+            return AICAM_OK;  /* already subscribed */
+        }
+    }
+    for (int i = 0; i < NM_EVT_SUBSCRIBER_MAX; i++) {
+        if (netif_event_cbs[i].cb == NULL) {
+            netif_event_cbs[i].cb = cb;
+            netif_event_cbs[i].user_ctx = user_ctx;
+            osMutexRelease(netif_manager_mutex);
+            return AICAM_OK;
+        }
+    }
+    osMutexRelease(netif_manager_mutex);
+    LOG_DRV_WARN("Netif event subscriber table full (%d)", NM_EVT_SUBSCRIBER_MAX);
+    return AICAM_ERROR_FULL;
+}
+
+int nm_unsubscribe_netif_event(netif_event_cb_t cb, void *user_ctx)
+{
+    (void)user_ctx;  /* matching is by callback only, ctx is irrelevant */
+
+    if (cb == NULL) return AICAM_ERROR_INVALID_PARAM;
+    if (netif_manager_mutex == NULL) return AICAM_ERROR_NOT_INITIALIZED;
+
+    osMutexAcquire(netif_manager_mutex, osWaitForever);
+    for (int i = 0; i < NM_EVT_SUBSCRIBER_MAX; i++) {
+        if (netif_event_cbs[i].cb == cb) {
+            netif_event_cbs[i].cb = NULL;
+            netif_event_cbs[i].user_ctx = NULL;
+            osMutexRelease(netif_manager_mutex);
+            return AICAM_OK;
+        }
+    }
+    osMutexRelease(netif_manager_mutex);
+    return AICAM_ERROR_INVALID_PARAM;  /* not subscribed */
+}
+
+void nm_report_netif_event(const char *if_name, netif_event_id_t event, const void *data)
+{
+    /* Snapshot under the lock, invoke outside it — same rules as the AP client
+     * fan-out above: subscribers may (un)subscribe from their own context and
+     * a callback may fire once more after its unsubscribe returns. */
+    netif_event_subscriber_t snapshot[NM_EVT_SUBSCRIBER_MAX];
+
+    if (if_name == NULL) return;
+    if (netif_manager_mutex == NULL) return;
+
+    if (event == NETIF_EVT_LINK_DOWN) {
+        /* Driver stop path of a controlled DOWN/UNINIT in progress: an
+         * expected link loss, not an unexpected one (see s_nm_stopping_if). */
+        bool stopping;
+        osMutexAcquire(netif_manager_mutex, osWaitForever);
+        stopping = nm_if_stop_in_progress(if_name);
+        osMutexRelease(netif_manager_mutex);
+        if (stopping) {
+            LOG_DRV_INFO("Netif %s: link down during controlled stop, not reported", if_name);
+            return;
+        }
+    }
+
+    osMutexAcquire(netif_manager_mutex, osWaitForever);
+    memcpy(snapshot, netif_event_cbs, sizeof(snapshot));
+    osMutexRelease(netif_manager_mutex);
+
+    for (int i = 0; i < NM_EVT_SUBSCRIBER_MAX; i++) {
+        if (snapshot[i].cb != NULL) {
+            snapshot[i].cb(if_name, event, data, snapshot[i].user_ctx);
         }
     }
 }
@@ -326,7 +554,12 @@ static int netif_manager_cmd(int argc, char* argv[])
     if (argc == 1) {
         LOG_SIMPLE("\r\nDefault netif: %s (%s)", nm_get_default_netif_name(), nm_get_set_default_netif_name());
         LOG_SIMPLE("Dns server list: %d.%d.%d.%d, %d.%d.%d.%d", default_dns_server[0].addr & 0xFF, (default_dns_server[0].addr >> 8) & 0xFF, (default_dns_server[0].addr >> 16) & 0xFF, (default_dns_server[0].addr >> 24) & 0xFF, default_dns_server[1].addr & 0xFF, (default_dns_server[1].addr >> 8) & 0xFF, (default_dns_server[1].addr >> 16) & 0xFF, (default_dns_server[1].addr >> 24) & 0xFF);
-        LOG_SIMPLE("Sntp server list: %s, %s, %s", default_sntp_server[0], default_sntp_server[1], default_sntp_server[2]);
+        LOG_SIMPLE("Sntp: %s, server list: %s", nm_sntp_is_running() ? "running" : "stopped",
+                   sntp_server_names[0][0] ? sntp_server_names[0] : "(none)");
+        for (int i = 1; i < SNTP_MAX_SERVERS; i++) {
+            if (sntp_server_names[i][0]) LOG_SIMPLE(", %s", sntp_server_names[i]);
+        }
+        LOG_SIMPLE("\r\n");
         LOG_SIMPLE("Netif list:\r\n");
         // Print all initialized network interface information, default interface first
         ret = nm_get_netif_list(&if_info_list);
@@ -358,8 +591,11 @@ static int netif_manager_cmd(int argc, char* argv[])
 #if NETIF_4G_CAT1_IS_ENABLE
     else if (strcmp(argv[1], NETIF_NAME_4G_CAT1) == 0) if_name = NETIF_NAME_4G_CAT1;
 #endif
-#if NETIF_USB_ECM_IS_ENABLE
-    else if (strcmp(argv[1], NETIF_NAME_USB_ECM) == 0) if_name = NETIF_NAME_USB_ECM;
+#if NETIF_USB_RNDIS_IS_ENABLE
+    else if (strcmp(argv[1], NETIF_NAME_USB_RNDIS) == 0) if_name = NETIF_NAME_USB_RNDIS;
+#endif
+#if NETIF_USB_DEV_IS_ENABLE
+    else if (strcmp(argv[1], NETIF_NAME_USB_DEV) == 0) if_name = NETIF_NAME_USB_DEV;
 #endif
     else {
         LOG_SIMPLE("Invalid netif name: %s\r\n", argv[1]);
@@ -788,6 +1024,12 @@ void netif_manager_change_default_if(void)
         if_name = default_if_name;
     } else {
         for (; i > 0; i--) {
+#if NETIF_USB_DEV_IS_ENABLE
+            /* ud is the PC-facing downstream netif: it has no uplink and must
+             * never become the default route (it stays in this list only for
+             * nm_get_netif_list() visibility). */
+            if (strcmp(if_name_type_list[i - 1].if_name, NETIF_NAME_USB_DEV) == 0) continue;
+#endif
             state = nm_get_netif_state(if_name_type_list[i - 1].if_name);
             if (state == NETIF_STATE_UP) {
                 if_name = if_name_type_list[i - 1].if_name;
@@ -805,8 +1047,8 @@ void netif_manager_change_default_if(void)
         if (strcmp(if_name, NETIF_NAME_4G_CAT1) == 0) default_if = eg912u_netif_ptr();
         else
 #endif
-#if NETIF_USB_ECM_IS_ENABLE
-        if (strcmp(if_name, NETIF_NAME_USB_ECM) == 0) default_if = usb_ecm_netif_ptr();
+#if NETIF_USB_RNDIS_IS_ENABLE
+        if (strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0) default_if = usb_rndis_netif_ptr();
         else
 #endif
         if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0) default_if = sl_net_client_netif_ptr();
@@ -848,7 +1090,9 @@ void netif_manager_change_nat_route(void)
         ap_nat_sta_entry.dest_net.addr = sta->ip_addr.addr;
         ap_nat_sta_entry.dest_netmask.addr = sta->netmask.addr;
         ap_nat_sta_entry.out_if = sta;
+        LOCK_TCPIP_CORE();
         ret = ip4_nat_add(&ap_nat_sta_entry);
+        UNLOCK_TCPIP_CORE();
         if (ret == ERR_OK) {
             ap_nat_sta_is_add = 1;
             LOG_DRV_INFO("Nat add: AP <-> STA");
@@ -856,7 +1100,9 @@ void netif_manager_change_nat_route(void)
             LOG_DRV_ERROR("Nat add fail: AP <-> STA, ret: %d", ret);
         }
     } else if (ap_nat_sta_is_add) {
+        LOCK_TCPIP_CORE();
         ip4_nat_remove(&ap_nat_sta_entry);
+        UNLOCK_TCPIP_CORE();
         ap_nat_sta_is_add = 0;
         LOG_DRV_INFO("Nat remove: AP <-> STA");
     }
@@ -870,7 +1116,9 @@ void netif_manager_change_nat_route(void)
         ap_nat_wn_entry.dest_net.addr = eth->ip_addr.addr;
         ap_nat_wn_entry.dest_netmask.addr = eth->netmask.addr;
         ap_nat_wn_entry.out_if = eth;
+        LOCK_TCPIP_CORE();
         ret = ip4_nat_add(&ap_nat_wn_entry);
+        UNLOCK_TCPIP_CORE();
         if (ret == ERR_OK) {
             ap_nat_wn_is_add = 1;
             LOG_DRV_INFO("Nat add: AP <-> WN");
@@ -878,7 +1126,9 @@ void netif_manager_change_nat_route(void)
             LOG_DRV_ERROR("Nat add fail: AP <-> WN, ret: %d", ret);
         }
     } else if (ap_nat_wn_is_add) {
+        LOCK_TCPIP_CORE();
         ip4_nat_remove(&ap_nat_wn_entry);
+        UNLOCK_TCPIP_CORE();
         ap_nat_wn_is_add = 0;
         LOG_DRV_INFO("Nat remove: AP <-> WN");
     }
@@ -894,6 +1144,8 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
     netif_info_t *netif_info = NULL;
     netif_state_t last_state = NETIF_STATE_MAX;
     if (netif_manager_mutex == NULL) return AICAM_ERROR_NOT_INITIALIZED;
+    bool controlled_stop = (cmd == NETIF_CMD_DOWN || cmd == NETIF_CMD_UNINIT);
+    if (controlled_stop) nm_if_stop_mark(if_name);
     
     start_tick = HAL_GetTick();
     if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 || strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
@@ -914,15 +1166,21 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
         w5500_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
         ret = w5500_netif_ctrl(if_name, cmd, param);
 #endif
-#if NETIF_USB_ECM_IS_ENABLE
-    } else if (strcmp(if_name, NETIF_NAME_USB_ECM) == 0) {
-        usb_ecm_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
-        ret = usb_ecm_netif_ctrl(if_name, cmd, param);
+#if NETIF_USB_RNDIS_IS_ENABLE
+    } else if (strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0) {
+        usb_rndis_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
+        ret = usb_rndis_netif_ctrl(if_name, cmd, param);
+#endif
+#if NETIF_USB_DEV_IS_ENABLE
+    } else if (strcmp(if_name, NETIF_NAME_USB_DEV) == 0) {
+        usb_dev_netif_ctrl(if_name, NETIF_CMD_STATE, &last_state);
+        ret = usb_dev_netif_ctrl(if_name, cmd, param);
 #endif
     } else if (strcmp(if_name, NETIF_NAME_LOCAL) == 0) {
         switch (cmd) {
             case NETIF_CMD_INFO:
                 netif_info = (netif_info_t *)param;
+                LOCK_TCPIP_CORE();
                 lo_netif = netif_find(NETIF_NAME_LOCAL"0");
                 if (netif_info != NULL && lo_netif != NULL) {
                     netif_info = (netif_info_t *)param;
@@ -944,6 +1202,7 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
                     memcpy(netif_info->gw, &lo_netif->gw.addr, sizeof(netif_info->gw));
                     ret = 0;
                 }
+                UNLOCK_TCPIP_CORE();
                 break;
             case NETIF_CMD_STATE:
                 *(netif_state_t *)param = NETIF_STATE_UP;
@@ -960,10 +1219,37 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
     #endif
     }
 
+    /* Controlled up/down transitions → IF_UP / IF_DOWN events (after the
+     * default-route re-pick, outside any driver mutex).
+     *  - An explicit DOWN/UNINIT reports IF_DOWN unconditionally on success:
+     *    it is an intent signal — after a driver-internal down (cable pull
+     *    reports LINK_DOWN and downs the netif itself) the state is already
+     *    DOWN, and the user's later "ifconfig down" must still read as
+     *    "stop trying", not fall through as a no-op.
+     *  - UP and CFG_EX report only on an actual transition, so a repeated up
+     *    or a same-state reconfigure stays silent. STATE never reaches here,
+     *    so the recursion is one level. */
+    if (ret == 0) {
+        netif_state_t new_state = NETIF_STATE_DEINIT;
+        if (cmd == NETIF_CMD_DOWN || cmd == NETIF_CMD_UNINIT) {
+            nm_report_netif_event(if_name, NETIF_EVT_IF_DOWN, NULL);
+        } else if (cmd == NETIF_CMD_UP || cmd == NETIF_CMD_CFG_EX) {
+            if (netif_manager_ctrl(if_name, NETIF_CMD_STATE, &new_state) == 0) {
+                if (new_state == NETIF_STATE_UP && last_state != NETIF_STATE_UP) {
+                    nm_report_netif_event(if_name, NETIF_EVT_IF_UP, NULL);
+                } else if (new_state != NETIF_STATE_UP && last_state == NETIF_STATE_UP) {
+                    nm_report_netif_event(if_name, NETIF_EVT_IF_DOWN, NULL);
+                }
+            }
+        }
+    }
+
     if (cmd == NETIF_CMD_INIT || cmd == NETIF_CMD_UP) {
         end_tick = HAL_GetTick();
         printf("%s %s: %ld / %ld ms\r\n", if_name, (cmd == NETIF_CMD_INIT) ? "init" : "up", end_tick - start_tick, end_tick);
     }
+    /* After the IF_DOWN report: LINK_DOWNs past this point are unexpected again. */
+    if (controlled_stop) nm_if_stop_unmark(if_name);
 
     return ret;
 }
@@ -1014,14 +1300,13 @@ void netif_manager_init(void)
 #endif
     
     // 6. Set DNS servers
+    LOCK_TCPIP_CORE();
     dns_setserver(0, &default_dns_server[0]);
     dns_setserver(1, &default_dns_server[1]);
+    UNLOCK_TCPIP_CORE();
     
-    // 7. Set SNTP servers
-    sntp_setservername(0, default_sntp_server[0]);
-    sntp_setservername(1, default_sntp_server[1]);
-    sntp_setservername(2, default_sntp_server[2]);
-    sntp_init();
+    // 7. Start SNTP from the persisted configuration (switch + server list)
+    sntp_apply_persisted_config();
     
     uint32_t elapsed_ms = osKernelGetTickCount() - start_time;
     LOG_DRV_INFO("Netif manager framework initialized in %u ms", elapsed_ms);
@@ -1221,6 +1506,128 @@ void nm_print_netif_info(const char *if_name, netif_info_t *netif_info)
     if (if_name != NULL) hal_mem_free(netif_info);
 }
 
+/* ==================== IPv4 static address helpers ==================== */
+
+int nm_ipv4_usable_host(uint32_t ip_h, uint32_t mask_h)
+{
+    uint32_t inv;
+    uint32_t host;
+    uint32_t net;
+
+    if (mask_h == 0U) {
+        return 0;
+    }
+    inv = ~mask_h;
+    /* Contiguous mask: ~mask is (1<<n)-1, so (~mask)+1 is a single bit. */
+    if (((inv + 1U) & inv) != 0U) {
+        return 0;
+    }
+    host = ip_h & inv;
+    net = ip_h & mask_h;
+    /* Reject network prefix 0, network address, and directed broadcast. */
+    return (net != 0U && host != 0U && host != inv) ? 1 : 0;
+}
+
+static uint32_t nm_octets_to_host(const uint8_t o[4])
+{
+    return ((uint32_t)o[0] << 24) | ((uint32_t)o[1] << 16) |
+           ((uint32_t)o[2] << 8) | (uint32_t)o[3];
+}
+
+int nm_ipv4_static_config_valid(const uint8_t ip[4], const uint8_t mask[4],
+                                const uint8_t gw[4])
+{
+    uint32_t ip_h;
+    uint32_t mask_h;
+    uint32_t gw_h;
+
+    if (ip == NULL || mask == NULL) {
+        return 0;
+    }
+    ip_h = nm_octets_to_host(ip);
+    mask_h = nm_octets_to_host(mask);
+    if (!nm_ipv4_usable_host(ip_h, mask_h)) {
+        return 0;
+    }
+    if (gw != NULL) {
+        gw_h = nm_octets_to_host(gw);
+        if (!nm_ipv4_usable_host(gw_h, mask_h)) {
+            return 0;
+        }
+        if ((ip_h & mask_h) != (gw_h & mask_h)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ==================== hotspot (AP) address plan ==================== */
+
+/*
+ * The hotspot address is web-configurable (network_service_config
+ * wifi_ap_ip/netmask, see json_config). The plan must keep:
+ *   - netmask contiguous and no longer than /24 — the AP DHCP pool is the
+ *     plan's first three octets + host octets 100..250 (dhcpserver.c),
+ *     which has to stay inside the subnet;
+ *   - the AP IP a usable host address (not network / directed broadcast).
+ * Anything invalid (or empty) falls back to the factory plan
+ * (NETIF_WIFI_AP_DEFAULT_IP/_MASK, 192.168.10.10/24).
+ */
+int nm_wifi_ap_addr_valid(const char *ip_str, const char *mask_str)
+{
+    ip4_addr_t ip, mask;
+    uint32_t h_mask, h_ip;
+
+    if (ip_str == NULL || mask_str == NULL) return 0;
+    if (ip_str[0] == '\0' || mask_str[0] == '\0') return 0;
+    if (ip4addr_aton(ip_str, &ip) == 0 || ip4addr_aton(mask_str, &mask) == 0) return 0;
+
+    h_mask = lwip_ntohl(mask.addr);
+    h_ip = lwip_ntohl(ip.addr);
+    /* /25 and longer would cut the fixed 100..250 pool out of the subnet */
+    if ((h_mask & 0xFFU) != 0U) {
+        return 0;
+    }
+    return nm_ipv4_usable_host(h_ip, h_mask);
+}
+
+int nm_wifi_ap_addr_plan(ip4_addr_t *ip_out, ip4_addr_t *mask_out,
+                         ip4_addr_t *client_out)
+{
+    char ip_str[WIFI_AP_IP_STR_LEN], mask_str[WIFI_AP_IP_STR_LEN];
+    ip4_addr_t ip, mask;
+
+    if (ip_out == NULL || mask_out == NULL) return AICAM_ERROR_INVALID_PARAM;
+
+    /* NETIF_WIFI_AP_DEFAULT_* are stored in lwip network byte order (same
+     * as ip4_addr_t.addr): assign straight into the address fields. */
+    ip.addr = (uint32_t)NETIF_WIFI_AP_DEFAULT_IP;
+    mask.addr = (uint32_t)NETIF_WIFI_AP_DEFAULT_MASK;
+
+    if (json_config_get_wifi_ap_addr(ip_str, mask_str) == AICAM_OK) {
+        if (nm_wifi_ap_addr_valid(ip_str, mask_str)) {
+            (void)ip4addr_aton(ip_str, &ip);
+            (void)ip4addr_aton(mask_str, &mask);
+        } else if (ip_str[0] != '\0' || mask_str[0] != '\0') {
+            LOG_DRV_WARN("invalid stored wifi ap addr %s/%s, using factory plan\r\n",
+                         ip_str, mask_str);
+        }
+    }
+
+    ip_out->addr = ip.addr;
+    mask_out->addr = mask.addr;
+    if (client_out != NULL) {
+        /* follow-AP USB client lease: the plan's first three octets with
+         * host octet .251 — outside the AP DHCP pool (100..250) and inside
+         * the subnet for every allowed mask (<= /24); .252 when the AP
+         * itself sits on .251. */
+        uint32_t h_ip = lwip_ntohl(ip.addr);
+        uint32_t chost = ((h_ip & 0xFFU) == 251U) ? 252U : 251U;
+        client_out->addr = lwip_htonl((h_ip & 0xFFFFFF00U) | chost);
+    }
+    return AICAM_OK;
+}
+
 /// @brief Get network interface configuration
 /// @param if_name Network interface name
 /// @param netif_cfg Network interface configuration pointer
@@ -1330,7 +1737,10 @@ static int nm_is_uplink_netif(const char *if_name)
             || strcmp(if_name, NETIF_NAME_ETH_WAN) == 0
             || strcmp(if_name, NETIF_NAME_WIFI_HALOW) == 0
             || strcmp(if_name, NETIF_NAME_4G_CAT1) == 0
-            || strcmp(if_name, NETIF_NAME_USB_ECM) == 0);
+#if NETIF_USB_RNDIS_IS_ENABLE
+            || strcmp(if_name, NETIF_NAME_USB_RNDIS) == 0
+#endif
+            );
 }
 
 /// @brief Reset lwip DNS servers to the boot defaults
@@ -1342,9 +1752,11 @@ static int nm_is_uplink_netif(const char *if_name)
 ///          DNS on connect: DHCP re-learns it, PoE re-applies user config.
 static void nm_reset_dns_servers(void)
 {
+    LOCK_TCPIP_CORE();
     for (int i = 0; i < DNS_MAX_SERVERS; i++) {
         dns_setserver(i, &boot_dns_server[i]);
     }
+    UNLOCK_TCPIP_CORE();
     LOG_DRV_INFO("DNS reset to boot defaults: %s, %s",
                  ipaddr_ntoa(&boot_dns_server[0]), ipaddr_ntoa(&boot_dns_server[1]));
 }
@@ -1392,11 +1804,18 @@ int nm_ctrl_netif_deinit(const char *if_name)
 /// @return Default network interface name
 const char *nm_get_default_netif_name(void)
 {
+    char name_copy[3] = {0, 0, 0};
+    LOCK_TCPIP_CORE();
     struct netif *netif = netif_get_default();
-    if (netif == NULL) return "NULL";
+    if (netif != NULL) {
+        name_copy[0] = netif->name[0];
+        name_copy[1] = netif->name[1];
+    }
+    UNLOCK_TCPIP_CORE();
+    if (name_copy[0] == 0) return "NULL";
     
     for (int i = 0; i < sizeof(if_name_type_list) / sizeof(if_name_type_t); i++) {
-        if (strncmp(netif->name, if_name_type_list[i].if_name, strlen(if_name_type_list[i].if_name)) == 0) {
+        if (strncmp(name_copy, if_name_type_list[i].if_name, strlen(if_name_type_list[i].if_name)) == 0) {
             return if_name_type_list[i].if_name;
         }
     }
@@ -1446,7 +1865,9 @@ int nm_ctrl_set_dns_server(int idx, uint8_t *dns_server)
 
     IP4_ADDR(&default_dns_server[idx], dns_server[0], dns_server[1], dns_server[2], dns_server[3]);
     LOG_DRV_INFO("Set DNS Server[%d]: %s", idx, ipaddr_ntoa(&default_dns_server[idx]));
+    LOCK_TCPIP_CORE();
     dns_setserver(idx, &default_dns_server[idx]);
+    UNLOCK_TCPIP_CORE();
     return AICAM_OK;
 }
 
@@ -1459,8 +1880,10 @@ int nm_ctrl_get_dns_server(int idx, uint8_t *dns_server)
 	const ip_addr_t *dns_addr = NULL;
     if (idx >= DNS_MAX_SERVERS || dns_server == NULL) return AICAM_ERROR_INVALID_PARAM;
 
+    LOCK_TCPIP_CORE();
     dns_addr = dns_getserver(idx);
     memcpy(dns_server, &(dns_addr->addr), 4);
+    UNLOCK_TCPIP_CORE();
     return AICAM_OK;
 }
 
@@ -1526,6 +1949,11 @@ int nm_wireless_update_scan_result(uint32_t timeout)
 
 int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout)
 {
+    return nm_wireless_update_scan_result_mode(if_name, timeout, 1);
+}
+
+int nm_wireless_update_scan_result_mode(const char *if_name, uint32_t timeout, int full_channel)
+{
     int ret = 0;
 
     if (if_name == NULL) {
@@ -1538,7 +1966,7 @@ int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout)
     } else
 #endif
     if (strcmp(if_name, NETIF_NAME_WIFI_STA) == 0 || strcmp(if_name, NETIF_NAME_WIFI_AP) == 0) {
-        ret = sl_net_update_strorage_scan_result(timeout);
+        ret = sl_net_update_strorage_scan_result_mode(timeout, full_channel);
     } else {
         return AICAM_ERROR_INVALID_PARAM;
     }
@@ -1548,6 +1976,11 @@ int nm_wireless_update_scan_result_ex(const char *if_name, uint32_t timeout)
         return ret;
     }
     return AICAM_OK;
+}
+
+int nm_wifi_ap_align_to_channel(uint8_t channel)
+{
+    return sl_net_ap_align_to_channel(channel);
 }
 
 void nm_print_wireless_scan_result(const char *if_name, wireless_scan_result_t *scan_result)

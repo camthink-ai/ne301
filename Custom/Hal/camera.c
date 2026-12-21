@@ -10,9 +10,160 @@
 #include "isp_param_conf.h"
 #include "isp_api.h"
 #include "isp_core.h"
+#include "isp_services.h"
+#include "json_config_mgr.h"    /* IMAGE_ISP_MODE_* for camera_fill_isp_iq_for_mode */
+#include "board_hw.h"           /* board_is_ir() for the IR-CUT filter */
+#include "cmw_os04c10.h"        /* CMW_OS04C10 exposure-cap override (motion-blur) */
+#include "os04c10_reg.h"        /* OS04C10_EXPOSURE_MAX */
+#include "main.h"               /* IR_CUT_A_* pin defines */
+
+/* AE restart state handed to the ISP middleware (QS fast wake): the AE loop
+ * writes its latest convergent exposure/gain here on every update, and AEC
+ * init resumes from it on camera restart (same session, or after wake when
+ * re-seeded from NVS "ae_state"). */
+static ISP_RestartStateTypeDef s_ae_restart_state = {0};
+
+void camera_ae_get_last(uint32_t *exposure_us, uint32_t *gain_mdb)
+{
+    if (exposure_us) *exposure_us = s_ae_restart_state.sensorExposure;
+    if (gain_mdb)    *gain_mdb    = s_ae_restart_state.sensorGain;
+}
+
+int camera_ae_set_last(uint32_t exposure_us, uint32_t gain_mdb)
+{
+    /* AEC init writes the restart exposure directly, before the first AE pass.
+     * Keep the learned seed but honor a cap tightened since the last wake. */
+    const uint32_t cap_us = camera_exposure_cap_get();
+    if (exposure_us < 100U) exposure_us = 100U;               /* garbage guard */
+    if (exposure_us > cap_us) exposure_us = cap_us;
+    if (gain_mdb < GAIN_MIN) gain_mdb = GAIN_MIN;
+    if (gain_mdb > 20000U) gain_mdb = 20000U;                 /* application cap */
+    s_ae_restart_state.sensorExposure = exposure_us;
+    s_ae_restart_state.sensorGain = gain_mdb;
+    s_ae_restart_state.sensorConfigured = 1;
+    return AICAM_OK;
+}
+
+aicam_bool_t camera_ae_last_valid(void)
+{
+    return s_ae_restart_state.sensorConfigured ? AICAM_TRUE : AICAM_FALSE;
+}
+
+int camera_exposure_cap_set(uint32_t cap_us)
+{
+    /* Motion-blur knob: cap_us=0 restores the driver default (33266).
+     * Range guard: 1000us floor rejects garbage, ceiling = driver max.
+     * Applied twice on purpose: the driver-side override survives camera
+     * re-init (GetSensorInfo), and the live ISP-handle mirror takes effect
+     * on the very next AE pass (the algo dereferences sensorInfo each
+     * iteration) — no stream restart needed. */
+    if (cap_us != 0U && (cap_us < 1000U || cap_us > OS04C10_EXPOSURE_MAX)) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    CMW_OS04C10_SetExposureCapOverride(cap_us);
+    ISP_HandleTypeDef *hIsp = CMW_CAMERA_GetISPHandle();
+    if (hIsp != NULL) {
+        hIsp->sensorInfo.exposure_max =
+            (cap_us != 0U) ? cap_us : OS04C10_EXPOSURE_MAX;
+    }
+    return AICAM_OK;
+}
+
+uint32_t camera_exposure_cap_get(void)
+{
+    uint32_t cap = CMW_OS04C10_GetExposureCapOverride();
+    return (cap != 0U) ? cap : OS04C10_EXPOSURE_MAX;
+}
+
+/* Exposure ceiling the AE can actually reach. camera_exposure_cap_get() is the
+ * sensor-level limit, but with anti-flicker active the AE rounds an exposure
+ * that sits more than 5% below the next multiple of the mains period down to
+ * the previous multiple (isp_ae_antiflicker). At 50Hz the 33266us limit is
+ * therefore never written: the AE tops out at 30000us. Any "exposure is at its
+ * ceiling" test must compare against this value, not the sensor limit. */
+uint32_t camera_exposure_ceiling_get(void)
+{
+    ISP_HandleTypeDef *hIsp = CMW_CAMERA_GetISPHandle();
+    ISP_IQParamTypeDef *iq;
+    uint32_t cap = camera_exposure_cap_get();
+    uint32_t period, next;
+
+    if (!hIsp) return cap;
+    iq = ISP_SVC_IQParam_Get(hIsp);
+    if (!iq || iq->AECAlgo.antiFlickerFreq == ANTIFLICKER_NONE) return cap;
+
+    /* same arithmetic as isp_ae_antiflicker() */
+    period = 1000U * 1000U / (2U * (uint32_t)iq->AECAlgo.antiFlickerFreq);
+    if (cap <= period) return cap;
+    next = (1U + cap / period) * period;
+    if ((cap * 100U) < (next * 95U)) {
+        return (cap / period) * period;
+    }
+    return cap;
+}
+
+int camera_stats_get_luma(uint8_t *luma, uint32_t *frame_id)
+{
+    ISP_HandleTypeDef *hIsp = CMW_CAMERA_GetISPHandle();
+    ISP_SVC_StatStateTypeDef snap_a, snap_b;
+
+    if (!hIsp || !luma) return AICAM_ERROR_NOT_INITIALIZED;
+    if (ISP_SVC_Stats_GetLatest(hIsp, &snap_a) != ISP_OK) return AICAM_ERROR;
+    if (ISP_SVC_Stats_GetLatest(hIsp, &snap_b) != ISP_OK) return AICAM_ERROR;
+    /* Same source discipline as the AE loop (isp_algo.c): external stats only
+     * when the appli registered GetExternalStatistics, otherwise internal
+     * down stats. Boards that register no such helper never update
+     * extFrameId (isp_services.c sets it inside the NULL guard), and
+     * WeightedAverageL would always return 0 — that keeps a QS verify gate
+     * below its fill floor until timeout in every wake. */
+    if (snap_a.extStats.nbAreas > 0 && snap_a.extStats.stats != NULL) {
+        if (snap_a.extFrameId != snap_b.extFrameId) return AICAM_ERROR_BUSY;
+        *luma = ISP_SVC_Stats_WeightedAverageL(&snap_a.extStats);
+        if (frame_id) *frame_id = snap_a.extFrameId;
+    } else {
+        if (snap_a.downFrameIdEnd != snap_b.downFrameIdEnd) return AICAM_ERROR_BUSY;
+        *luma = snap_a.down.averageL;
+        if (frame_id) *frame_id = snap_a.downFrameIdEnd;
+    }
+    return AICAM_OK;
+}
+
+int camera_ae_get_target(uint8_t *target)
+{
+    ISP_HandleTypeDef *hIsp = CMW_CAMERA_GetISPHandle();
+    ISP_IQParamTypeDef *iq;
+
+    if (!hIsp || !target) return AICAM_ERROR_NOT_INITIALIZED;
+    iq = ISP_SVC_IQParam_Get(hIsp);
+    if (!iq) return AICAM_ERROR_NOT_INITIALIZED;
+    *target = (uint8_t)iq->AECAlgo.exposureTarget;
+    return AICAM_OK;
+}
 
 // Constant definitions
 #define CAMERA_TASK_DELAY_MS            0
+/* IR-CUT filter state owned by this component (IR boards): 0 = day (color),
+ * 1 = night (IR), 0xFF = unavailable (standard board / not initialized).
+ * Polarity is an implementation detail: NEW filter (2026-11 hardware swap)
+ * is INVERTED vs the old one — HIGH = day, LOW = night.
+ *
+ * The filter driver is edge-driven and the lens position is unknown after
+ * power-up. Homing keeps the previously shipped two-stage timing, mirrored:
+ * camera_init claims the pin at the strap level (HIGH = day, no edge — the
+ * sensor rail has just been enabled and an edge this early could precede
+ * driver power-up), then cameraProcess issues the one deterministic falling
+ * edge (LOW = night) before CAM_Init, after a short rail-stabilization
+ * delay. NIGHT wakes then need zero further mechanical moves (same-level
+ * switch commands are no-ops), DAY wakes get one edge from the day/night
+ * logic. CAM_CMD_IRCUT_SET only writes on an actual level change. */
+static uint8_t s_ircut_state = 0xFF;          /* commanded state (0/1) or 0xFF */
+
+/* Level write for a commanded state (NEW filter: HIGH = day, LOW = night). */
+static void camera_ircut_write(uint8_t night)
+{
+    HAL_GPIO_WritePin(IR_CUT_A_GPIO_Port, IR_CUT_A_Pin,
+                      night ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
 #define CAMERA_ISP_SEM_TIMEOUT_MS       50
 #define CAMERA_BUFFER_TIMEOUT_MS        50
 #define CAMERA_MEMORY_ALIGNMENT         32
@@ -24,6 +175,7 @@ static int pipe_buffer_acquire(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_p
 static int pipe_buffer_release(pipe_buffer_t *pipe_buffer, pipe_params_t *pipe_param, camera_dq_t *dq);
 
 static camera_t g_camera = {0};
+
 const osThreadAttr_t cameraTask_attributes = {
     .name = "cameraTask",
     .priority = (osPriority_t) osPriorityRealtime,
@@ -47,388 +199,6 @@ static const char *sensor_names[] = {
     "CMW_OS04C10",
 };
 
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-#ifdef ISP_ENABLE_UVC
-#include "usbx_conf.h"
-#endif
-
-extern CMW_Sensor_if_t Camera_Drv;
-extern DCMIPP_HandleTypeDef hcamera_dcmipp;
-ISP_HandleTypeDef hIsp;
-static uint8_t isp_is_init = 0, isp_is_start = 0;
-
-/**
-* @brief  Get the sensor info
-* @param  camera_instance: camera instance
-* @param  info: sensor info
-* @retval Operation result
-*/
-ISP_StatusTypeDef GetSensorInfo(uint32_t camera_instance, ISP_SensorInfoTypeDef *info)
-{
-    UNUSED(camera_instance);
-
-    if (CMW_CAMERA_GetSensorInfo(info) != CMW_ERROR_NONE)
-        return ISP_ERR_SENSORINFO;
-
-    // info->width = g_camera.pipe1_param.width;
-    // info->height = g_camera.pipe1_param.height;
-    return ISP_OK;
-}
-
-/**
-* @brief  Set the sensor gain
-* @param  camera_instance: camera instance
-* @param  gain: sensor gain to be applied
-* @retval Operation result
-*/
-ISP_StatusTypeDef SetSensorGain(uint32_t camera_instance, int32_t gain)
-{
-    UNUSED(camera_instance);
-
-    if (CMW_CAMERA_SetGain(gain) != CMW_ERROR_NONE)
-        return ISP_ERR_SENSORGAIN;
-
-    return ISP_OK;
-}
-
-/**
-* @brief  Get the sensor gain
-* @param  camera_instance: camera instance
-* @param  gain: current sensor gain
-* @retval Operation result
-*/
-ISP_StatusTypeDef GetSensorGain(uint32_t camera_instance, int32_t *gain)
-{
-    UNUSED(camera_instance);
-
-    if (CMW_CAMERA_GetGain(gain) != CMW_ERROR_NONE)
-        return ISP_ERR_SENSORGAIN;
-
-    return ISP_OK;
-}
-
-/**
-* @brief  Set the sensor exposure
-* @param  Instance: camera instance
-* @param  Gain: sensor exposure to be applied
-* @retval Operation result
-*/
-ISP_StatusTypeDef SetSensorExposure(uint32_t camera_instance, int32_t exposure)
-{
-    UNUSED(camera_instance);
-
-    if (CMW_CAMERA_SetExposure(exposure) != CMW_ERROR_NONE)
-        return ISP_ERR_SENSOREXPOSURE;
-
-    return ISP_OK;
-}
-
-/**
-* @brief  Get the sensor exposure
-* @param  camera_instance: camera instance
-* @param  gain: current sensor gain
-* @retval Operation result
-*/
-ISP_StatusTypeDef GetSensorExposure(uint32_t camera_instance, int32_t *exposure)
-{
-    UNUSED(camera_instance);
-
-    if (CMW_CAMERA_GetExposure(exposure) != CMW_ERROR_NONE)
-        return ISP_ERR_SENSOREXPOSURE;
-
-    return ISP_OK;
-}
-
-/**
-  * @brief  Set the sensor test pattern
-  * @param  camera_instance: camera instance
-  * @param  mode: sensor test pattern to be applied
-  * @retval Operation result
-  */
-ISP_StatusTypeDef SetSensorTestPattern(uint32_t camera_instance, int32_t mode)
-{
-    UNUSED(camera_instance);
-
-    if (CMW_CAMERA_SetTestPattern(mode) != CMW_ERROR_NONE)
-        return ISP_ERR_EINVAL;
-
-    return ISP_OK;
-}
-
-/**
-* @brief  Helper for ISP to start camera preview
-* @param  hDcmipp Pointer to the dcmipp device
-* @retval ISP status operation
-*/
-ISP_StatusTypeDef Camera_StartPreview(void *pDcmipp)
-{
-    UNUSED(pDcmipp);
-    // printf("Camera_StartPreview\r\n");
-    return ISP_OK;
-}   
-
-/**
-* @brief  Helper for ISP to stop camera preview
-* @param  hDcmipp Pointer to the dcmipp device
-* @retval ISP status operation
-*/
-ISP_StatusTypeDef Camera_StopPreview(void *pDcmipp)
-{
-    UNUSED(pDcmipp);
-    // printf("Camera_StopPreview\r\n");
-    return ISP_OK;
-}
-
-#ifdef ISP_ENABLE_UVC
-/* UVC frame buffer for RGB888 -> YUV422 (YUYV) conversion */
-static uint8_t *uvc_frame_buf = NULL;
-static uint32_t uvc_frame_buf_size = 0;
-
-typedef struct {
-    osThreadId_t thread_id;
-    osSemaphoreId_t sem;
-    uint8_t *pipe2_buf;
-    int pipe2_size;
-} uvc_task_ctx_t;
-
-static uvc_task_ctx_t g_uvc_ctx = {0};
-
-/* Clamp helper for conversion */
-static inline uint8_t clamp_u8(int32_t v)
-{
-    if (v < 0) {
-        return 0;
-    }
-    if (v > 255) {
-        return 255;
-    }
-    return (uint8_t)v;
-}
-
-/* Convert a RGB888 frame to YUV422 (YUYV) format.
- * src: RGB888 buffer (3 bytes per pixel)
- * dst: YUYV buffer (4 bytes per 2 pixels)
- * width, height: frame resolution
- */
-static void rgb888_to_yuv422_yuyv(const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height)
-{
-    const uint32_t pixel_count = width * height;
-    uint32_t i = 0;
-    uint32_t dst_index = 0;
-
-    while (i + 1U < pixel_count) {
-        uint32_t src_index0 = i * 3U;
-        uint32_t src_index1 = (i + 1U) * 3U;
-
-        int32_t r0 = src[src_index0 + 0];
-        int32_t g0 = src[src_index0 + 1];
-        int32_t b0 = src[src_index0 + 2];
-
-        int32_t r1 = src[src_index1 + 0];
-        int32_t g1 = src[src_index1 + 1];
-        int32_t b1 = src[src_index1 + 2];
-
-        /* Fixed-point BT.601 conversion */
-        int32_t y0 = ( 77 * r0 + 150 * g0 +  29 * b0) >> 8;
-        int32_t y1 = ( 77 * r1 + 150 * g1 +  29 * b1) >> 8;
-        int32_t u  = ((-43 * r0 -  85 * g0 + 128 * b0) >> 8) + 128;
-        int32_t v  = ((128 * r0 - 107 * g0 -  21 * b0) >> 8) + 128;
-
-        dst[dst_index + 0] = clamp_u8(y0);
-        dst[dst_index + 1] = clamp_u8(u);
-        dst[dst_index + 2] = clamp_u8(y1);
-        dst[dst_index + 3] = clamp_u8(v);
-
-        dst_index += 4U;
-        i += 2U;
-    }
-
-    /* Handle odd pixel count: duplicate last pixel chroma */
-    if (i < pixel_count) {
-        uint32_t src_index = i * 3U;
-        int32_t r = src[src_index + 0];
-        int32_t g = src[src_index + 1];
-        int32_t b = src[src_index + 2];
-
-        int32_t y = ( 77 * r + 150 * g +  29 * b) >> 8;
-        int32_t u = ((-43 * r -  85 * g + 128 * b) >> 8) + 128;
-        int32_t v = ((128 * r - 107 * g -  21 * b) >> 8) + 128;
-
-        dst[dst_index + 0] = clamp_u8(y);
-        dst[dst_index + 1] = clamp_u8(u);
-        dst[dst_index + 2] = clamp_u8(y);
-        dst[dst_index + 3] = clamp_u8(v);
-    }
-}
-
-static void uvcSendTask(void *argument)
-{
-    (void)argument;
-
-    for (;;) {
-        if (osSemaphoreAcquire(g_uvc_ctx.sem, osWaitForever) != osOK) {
-            continue;
-        }
-
-        uint8_t *pipe2_buf = g_uvc_ctx.pipe2_buf;
-        int buf_size = g_uvc_ctx.pipe2_size;
-
-        if (pipe2_buf == NULL || buf_size <= 0 ||
-            g_camera.pipe2_param.width <= 0 || g_camera.pipe2_param.height <= 0) {
-            g_uvc_ctx.pipe2_buf = NULL;
-            g_uvc_ctx.pipe2_size = 0;
-            continue;
-        }
-
-        uint32_t width = (uint32_t)g_camera.pipe2_param.width;
-        uint32_t height = (uint32_t)g_camera.pipe2_param.height;
-        uint32_t required_size = width * height * 2U; /* YUYV: 2 bytes per pixel */
-
-        if (uvc_frame_buf == NULL || uvc_frame_buf_size < required_size) {
-            if (uvc_frame_buf != NULL) {
-                hal_mem_free(uvc_frame_buf);
-                uvc_frame_buf = NULL;
-                uvc_frame_buf_size = 0;
-            }
-            uvc_frame_buf = hal_mem_alloc_aligned(required_size,
-                                                  CAMERA_MEMORY_ALIGNMENT,
-                                                  MEM_LARGE);
-            if (uvc_frame_buf == NULL) {
-                LOG_DRV_ERROR("UVC frame buffer alloc failed (size=%lu)\r\n",
-                              (unsigned long)required_size);
-                device_ioctl(g_camera.dev, CAM_CMD_RETURN_PIPE2_BUFFER, pipe2_buf, 0);
-                g_uvc_ctx.pipe2_buf = NULL;
-                g_uvc_ctx.pipe2_size = 0;
-                continue;
-            }
-            uvc_frame_buf_size = required_size;
-        }
-
-        rgb888_to_yuv422_yuyv(pipe2_buf, uvc_frame_buf, width, height);
-
-        int uvc_ret = usb_uvc_show_frame(uvc_frame_buf, (int)required_size);
-        if (uvc_ret != 0) {
-            LOG_DRV_DEBUG("usb_uvc_show_frame returned %d\r\n", uvc_ret);
-        }
-
-        device_ioctl(g_camera.dev, CAM_CMD_RETURN_PIPE2_BUFFER, pipe2_buf, 0);
-
-        g_uvc_ctx.pipe2_buf = NULL;
-        g_uvc_ctx.pipe2_size = 0;
-    }
-}
-#endif
-
-static uint8_t *isp_tool_buf = NULL;
-
-/**
-* @brief  Helper for ISP to dump a frame
-* @param  hDcmipp Pointer to the dcmipp device
-* @param  Pipe    Pipe where to perform the dump ('DUMP'(0) or 'ANCILLARY'(2))
-* @param  Config  Dump with the current pipe config, or without downsizing with
-*                 a specific pixel format.
-* @param  pBuffer Pointer to the address of the dumped buffer (output parameter)
-* @param  pMeta   Pointer to buffer meta data (output parameter)
-* @retval ISP status operation
-*/
-ISP_StatusTypeDef Camera_DumpFrame(void *pDcmipp, uint32_t Pipe, ISP_DumpCfgTypeDef Config,
-uint32_t **pBuffer, ISP_DumpFrameMetaTypeDef *pMeta)
-{
-    int ret = 0, try_times = 0, isp_tool_buf_index = 0;
-    uint8_t *fb_buffer = NULL;
-    DCMIPP_HandleTypeDef *pHdcmipp = (DCMIPP_HandleTypeDef*)pDcmipp;
-    /* Check handle validity */
-    if ((pHdcmipp == NULL) || (pBuffer == NULL) || (pMeta == NULL))
-    {
-        return ISP_ERR_EINVAL;
-    }
-
-    // printf("Camera_DumpFrame\r\n");
-    // printf("Pipe: %d\r\n", Pipe);
-    // printf("Config: %d\r\n", Config);
-
-    if (isp_tool_buf == NULL) {
-        isp_tool_buf = hal_mem_alloc_aligned(PIPE1_DEFAULT_WIDTH * PIPE1_DEFAULT_HEIGHT * 3, CAMERA_MEMORY_ALIGNMENT, MEM_LARGE);
-        if (isp_tool_buf == NULL) {
-            return ISP_ERR_DCMIPP_NOMEM;
-        }
-    }
-    
-    if (g_camera.dev == NULL) {
-        return ISP_ERR_STAT_EINVAL;
-    }
-
-    if (g_camera.state.pipe1_state != PIPE_START) {
-        ret = device_ioctl(g_camera.dev, CAM_CMD_SET_PIPE1_START, NULL, 0);
-        if (ret != AICAM_OK) {
-            return ISP_ERR_DCMIPP_STATE;
-        }
-    }
-
-    do {
-        ret = device_ioctl(g_camera.dev, CAM_CMD_GET_PIPE1_BUFFER, (uint8_t *)&fb_buffer, 0);
-        if (ret <= 0) {
-            if (++try_times > 10) {
-                return ISP_ERR_DCMIPP_FRAMESIZE;
-            }
-            osDelay(1);
-        }
-    } while (ret <= 0);
-
-    printf("fb_buffer: %p\r\n", fb_buffer);
-    if (ret > PIPE1_DEFAULT_WIDTH * PIPE1_DEFAULT_HEIGHT * PIPE1_DEFAULT_BPP) {
-        device_ioctl(g_camera.dev, CAM_CMD_RETURN_PIPE1_BUFFER, fb_buffer, 0);
-        return ISP_ERR_DCMIPP_FRAMESIZE;
-    }
-
-    if (PIPE1_DEFAULT_BPP == 4) {
-        // ARGB8888 to RGB888
-        for (int i = 0; i < ret; i += 4) {
-            isp_tool_buf[isp_tool_buf_index++] = fb_buffer[i];
-            isp_tool_buf[isp_tool_buf_index++] = fb_buffer[i + 1];
-            isp_tool_buf[isp_tool_buf_index++] = fb_buffer[i + 2];
-        }
-    } else if (PIPE1_DEFAULT_BPP == 2) {
-        // RGB565 to RGB888
-        uint16_t rgb565 = 0;
-        uint8_t r5 = 0, g6 = 0, b5 = 0;
-        for (int i = 0; i < ret; i += 2) {
-            rgb565 = (fb_buffer[i + 1] << 8) | fb_buffer[i];
-            b5 = (rgb565 >> 11) & 0x1f;
-            g6 = (rgb565 >> 5) & 0x3f;
-            r5 = (rgb565 >> 0) & 0x1f;
-            isp_tool_buf[isp_tool_buf_index++] = (r5 << 3) | (r5 >> 2);
-            isp_tool_buf[isp_tool_buf_index++] = (g6 << 2) | (g6 >> 4);
-            isp_tool_buf[isp_tool_buf_index++] = (b5 << 3) | (b5 >> 2);
-        }
-    } else {
-        memcpy(isp_tool_buf, fb_buffer, ret);
-    }
-    device_ioctl(g_camera.dev, CAM_CMD_RETURN_PIPE1_BUFFER, fb_buffer, 0);
-    *pBuffer = (uint32_t *)isp_tool_buf;
-    pMeta->width = g_camera.pipe1_param.width;
-    pMeta->height = g_camera.pipe1_param.height;
-    pMeta->pitch = g_camera.pipe1_param.width * 3;
-    pMeta->size = pMeta->height * pMeta->pitch;
-    pMeta->format = ISP_FORMAT_RGB888;
-    
-    // printf("Dumped frame meta: width=%d, height=%d, pitch=%d, size=%d, format=%d\r\n",
-        // pMeta->width, pMeta->height, pMeta->pitch, pMeta->size, pMeta->format);
-    return ISP_OK;
-}
-
-ISP_AppliHelpersTypeDef appliHelpers = {
-    .GetSensorInfo = GetSensorInfo,
-    .SetSensorGain = SetSensorGain,
-    .GetSensorGain = GetSensorGain,
-    .SetSensorExposure = SetSensorExposure,
-    .GetSensorExposure = GetSensorExposure,
-    .StartPreview = Camera_StartPreview,
-    .StopPreview = Camera_StopPreview,
-    .DumpFrame = Camera_DumpFrame,
-    .SetSensorTestPattern = SetSensorTestPattern,
-};
-#endif
 
 
 void buffer_reset(pipe_buffer_t *bufs, int nb, camera_dq_t *dq)
@@ -506,6 +276,7 @@ pipe_buffer_t* buffer_get_latest_ready(pipe_buffer_t *bufs, int nb, camera_dq_t 
     pipe_buffer_t* latest = NULL;
     uint32_t max_frame_id = 0;
 
+
     for (int i = 0; i < nb; ++i) {
         if (bufs[i].state >= BUFFER_READY && !bufs[i].is_locked) {
             if (latest == NULL || bufs[i].frame_id > max_frame_id) {
@@ -535,101 +306,130 @@ pipe_buffer_t* buffer_get_latest_ready(pipe_buffer_t *bufs, int nb, camera_dq_t 
         }
         if (latest != NULL) latest->owner_count++;
     }
+
+
     // printf("latest buffer(%p) frame_id=%ld, owner_count=%d, requester=%p\r\n", latest, latest ? latest->frame_id : -1, latest ? latest->owner_count : -1, requester);
     return latest;
 }
 
 
+/* The complete ISP_IQParamTypeDef table of a profile for a sensor. Sensors
+   without per-profile tuning (IMX335, VD66GY) have a single table that every
+   profile maps to. */
+static const ISP_IQParamTypeDef *camera_iq_profile_table(CMW_Sensor_Name_t sensor,
+                                                         cam_iq_profile_t profile)
+{
+    switch (sensor) {
+        case CMW_IMX335_Sensor:
+            return &ISP_IQParamCacheInit_IMX335;
+        case CMW_VD66GY_Sensor:
+            return &ISP_IQParamCacheInit_VD66GY;
+        default:
+            break;
+    }
+    switch (profile) {
+        case CAM_IQ_PROFILE_STD_INDOOR:
+            return &ISP_IQProfile_OS04C10_STD_INDOOR;
+        case CAM_IQ_PROFILE_IR_DAY_INDOOR:
+            return &ISP_IQProfile_OS04C10_IR_DAY_INDOOR;
+        case CAM_IQ_PROFILE_IR_DAY_OUTDOOR:
+            return &ISP_IQProfile_OS04C10_IR_DAY_OUTDOOR;
+        case CAM_IQ_PROFILE_IR_NIGHT:
+            return &ISP_IQProfile_OS04C10_IR_NIGHT;
+        case CAM_IQ_PROFILE_STD_OUTDOOR:
+        default:
+            return &ISP_IQProfile_OS04C10_STD_OUTDOOR;
+    }
+}
+
+/* Stock table used until a service selects a profile: the outdoor day tuning
+   of this board variant (the former per-sensor default table). */
 static void camera_copy_default_isp_iq(CMW_Sensor_Name_t sensor_id, ISP_IQParamTypeDef *dst)
 {
+    cam_iq_profile_t profile = (board_is_ir() == AICAM_TRUE) ? CAM_IQ_PROFILE_IR_DAY_OUTDOOR
+                                                             : CAM_IQ_PROFILE_STD_OUTDOOR;
+
     if (!dst) {
         return;
     }
-    switch (sensor_id) {
-        case CMW_IMX335_Sensor:
-            memcpy(dst, &ISP_IQParamCacheInit_IMX335, sizeof(ISP_IQParamTypeDef));
-            break;
-        case CMW_VD66GY_Sensor:
-            memcpy(dst, &ISP_IQParamCacheInit_VD66GY, sizeof(ISP_IQParamTypeDef));
-            break;
-        case CMW_OS04C10_Sensor:
-            memcpy(dst, &ISP_IQParamCacheInit_OS04C10, sizeof(ISP_IQParamTypeDef));
-            break;
-        default:
-            memcpy(dst, &ISP_IQParamCacheInit_OS04C10, sizeof(ISP_IQParamTypeDef));
-            break;
-    }
+    memcpy(dst, camera_iq_profile_table(sensor_id, profile), sizeof(ISP_IQParamTypeDef));
 }
 
-void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq)
+cam_iq_profile_t camera_iq_profile_for_mode(uint32_t isp_mode, uint32_t day_scene)
 {
+    if (board_is_ir() == AICAM_TRUE) {
+        if (isp_mode == IMAGE_ISP_MODE_NIGHT) {
+            return CAM_IQ_PROFILE_IR_NIGHT;
+        }
+        if (isp_mode == IMAGE_ISP_MODE_INDOOR) {
+            return CAM_IQ_PROFILE_IR_DAY_INDOOR;
+        }
+        if (isp_mode == IMAGE_ISP_MODE_OUTDOOR) {
+            return CAM_IQ_PROFILE_IR_DAY_OUTDOOR;
+        }
+        /* AUTO (and anything else): the configured daytime scene. */
+        return (day_scene == IMAGE_ISP_MODE_INDOOR) ? CAM_IQ_PROFILE_IR_DAY_INDOOR
+                                                    : CAM_IQ_PROFILE_IR_DAY_OUTDOOR;
+    }
+
+    /* Standard board: CUSTOM is resolved from NVS by the callers, everything
+       that gets here is a built-in scene. */
+    return (isp_mode == IMAGE_ISP_MODE_INDOOR) ? CAM_IQ_PROFILE_STD_INDOOR
+                                               : CAM_IQ_PROFILE_STD_OUTDOOR;
+}
+
+void camera_fill_isp_iq_profile(cam_iq_profile_t profile, ISP_IQParamTypeDef *out_iq)
+{
+    CMW_Sensor_Name_t sensor = CMW_UNKNOWN_Sensor;
+
     if (!out_iq) {
         return;
     }
-    CMW_Sensor_Name_t sensor = CMW_UNKNOWN_Sensor;
-    if (CMW_CAMERA_GetSensorName(&sensor) != CMW_ERROR_NONE) {
-        memset(out_iq, 0, sizeof(ISP_IQParamTypeDef));
-        return;
+    (void)CMW_CAMERA_GetSensorName(&sensor);
+    /* The profile is a complete ISP_IQParamTypeDef: copy it verbatim, no
+       code-level patching of individual blocks. */
+    memcpy(out_iq, camera_iq_profile_table(sensor, profile), sizeof(ISP_IQParamTypeDef));
+}
+
+void camera_fill_isp_iq_for_mode(uint32_t isp_mode, uint32_t day_scene, ISP_IQParamTypeDef *out_iq)
+{
+    camera_fill_isp_iq_profile(camera_iq_profile_for_mode(isp_mode, day_scene), out_iq);
+}
+
+/* Number of populated white-balance references: the free slots behind the last
+   one carry a reference color temperature of 0. */
+static uint32_t camera_awb_profile_count(const ISP_AWBAlgoTypeDef *awb)
+{
+    uint32_t n = 0U;
+    while (n < ISP_AWB_COLORTEMP_REF && awb->referenceColorTemp[n] != 0U) {
+        n++;
     }
-    camera_copy_default_isp_iq(sensor, out_iq);
-    /* Indoor: IQTune snapshot — contrast curve + statistic region (OS04C10 full frame). */
-    if (scene == CAM_IQ_SCENE_INDOOR) {
-        out_iq->contrast.enable = 1;
-        /* Contrast strength: IQT unit x100 (e.g. 100 = 1.0), from IQTune "Contrast 1" / INDOOR */
-        out_iq->contrast.coeff.LUM_0 = 50;
-        out_iq->contrast.coeff.LUM_32 = 80;
-        out_iq->contrast.coeff.LUM_64 = 94;
-        out_iq->contrast.coeff.LUM_96 = 100;
-        out_iq->contrast.coeff.LUM_128 = 100;
-        out_iq->contrast.coeff.LUM_160 = 102;
-        out_iq->contrast.coeff.LUM_192 = 110;
-        out_iq->contrast.coeff.LUM_224 = 112;
-        out_iq->contrast.coeff.LUM_256 = 120;
-        if (sensor == CMW_OS04C10_Sensor) {
-            out_iq->statAreaStatic.X0 = 109U;
-            out_iq->statAreaStatic.Y0 = 92U;
-            out_iq->statAreaStatic.XSize = 2418U;
-            out_iq->statAreaStatic.YSize = 1329U;
+    return n;
+}
+
+/* Compare the effective AWB curves reference by reference (no struct memcmp:
+   that would also flag padding bytes). Labels are identification text and the
+   trailing free slots are not part of the curve - IQTune exports of the same
+   tuning differ in both. */
+static aicam_bool_t camera_awb_curve_differ(const ISP_AWBAlgoTypeDef *a, const ISP_AWBAlgoTypeDef *b)
+{
+    uint32_t n = camera_awb_profile_count(a);
+    uint32_t i;
+
+    if (camera_awb_profile_count(b) > n) {
+        n = camera_awb_profile_count(b);
+    }
+    for (i = 0U; i < n; i++) {
+        if (a->referenceColorTemp[i] != b->referenceColorTemp[i] ||
+            a->ispGainR[i] != b->ispGainR[i] ||
+            a->ispGainG[i] != b->ispGainG[i] ||
+            a->ispGainB[i] != b->ispGainB[i] ||
+            memcmp(a->coeff[i], b->coeff[i], sizeof(a->coeff[i])) != 0 ||
+            memcmp(a->referenceRGB[i], b->referenceRGB[i], sizeof(a->referenceRGB[i])) != 0) {
+            return AICAM_TRUE;
         }
     }
-}
-
-#define CAMERA_ISP_COEFF_UNIT   100000000
-#define CAMERA_LUMA_COEFF_R     29900000
-#define CAMERA_LUMA_COEFF_G     58700000
-#define CAMERA_LUMA_COEFF_B     11400000
-
-void camera_apply_grayscale_iq(ISP_IQParamTypeDef *iq, aicam_bool_t grayscale)
-{
-    int row;
-
-    if (iq == NULL) {
-        return;
-    }
-    if (grayscale != AICAM_TRUE) {
-        return;
-    }
-
-    iq->AWBAlgo.enable = 0;
-    iq->colorConvStatic.enable = 1;
-    for (row = 0; row < 3; row++) {
-        iq->colorConvStatic.coeff[row][0] = CAMERA_LUMA_COEFF_R;
-        iq->colorConvStatic.coeff[row][1] = CAMERA_LUMA_COEFF_G;
-        iq->colorConvStatic.coeff[row][2] = CAMERA_LUMA_COEFF_B;
-    }
-    if (iq->ispGainStatic.enable) {
-        iq->ispGainStatic.ispGainR = CAMERA_ISP_COEFF_UNIT;
-        iq->ispGainStatic.ispGainG = CAMERA_ISP_COEFF_UNIT;
-        iq->ispGainStatic.ispGainB = CAMERA_ISP_COEFF_UNIT;
-    }
-}
-
-void camera_configure_pipe1_grayscale(pipe_params_t *pipe1, aicam_bool_t grayscale)
-{
-    (void)pipe1;
-    (void)grayscale;
-    /* Grayscale is applied via ISP (camera_apply_grayscale_iq); keep PIPE1 RGB565 so
-     * video pipeline / encoder stride (bpp=2) stays consistent. */
+    return AICAM_FALSE;
 }
 
 int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
@@ -645,9 +445,10 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
-    /* Only write blocks whose values actually differ from the current cache.
-       Every ISP_SVC_ISP_Set* function internally does Disable→Write→Enable,
-       so writing an unchanged block causes a needless pipeline blink.
+    /* Brings the WHOLE incoming profile in on a running pipeline. Only write
+       blocks whose values actually differ from the current cache: every
+       ISP_SVC_ISP_Set* function internally does Disable→Write→Enable, so
+       writing an unchanged block causes a needless pipeline blink.
 
        Conditions mirror ISP_Start() in isp_core.c — optional blocks are
        only applied when their enable flag is set (and for gain/colorConv,
@@ -668,14 +469,21 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
         cached->contrast = iq->contrast;
     }
 
-    if (iq->badPixelStatic.enable &&
-        memcmp(&iq->badPixelStatic, &cached->badPixelStatic, sizeof(iq->badPixelStatic)) != 0) {
+    /* Static bad-pixel block. count is a reported output, not a setting:
+       compare the settings only. A profile may also DISABLE a block the
+       previous one had enabled, so compare instead of testing the incoming
+       enable flag. While the dynamic bad-pixel algorithm ran it owned the
+       hardware strength: a profile that turns it off must put the table's
+       static strength back (cached->badPixelAlgo is synced at the end). */
+    if (iq->badPixelStatic.enable != cached->badPixelStatic.enable ||
+        iq->badPixelStatic.strength != cached->badPixelStatic.strength ||
+        (cached->badPixelAlgo.enable != 0U && iq->badPixelAlgo.enable == 0U)) {
         ISP_SVC_ISP_SetBadPixel(hIsp, &iq->badPixelStatic);
-        cached->badPixelStatic = iq->badPixelStatic;
+        cached->badPixelStatic.enable = iq->badPixelStatic.enable;
+        cached->badPixelStatic.strength = iq->badPixelStatic.strength;
     }
 
-    if (iq->blackLevelStatic.enable &&
-        memcmp(&iq->blackLevelStatic, &cached->blackLevelStatic, sizeof(iq->blackLevelStatic)) != 0) {
+    if (memcmp(&iq->blackLevelStatic, &cached->blackLevelStatic, sizeof(iq->blackLevelStatic)) != 0) {
         ISP_SVC_ISP_SetBlackLevel(hIsp, &iq->blackLevelStatic);
         cached->blackLevelStatic = iq->blackLevelStatic;
     }
@@ -693,17 +501,54 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
     /* AEC/AWB-managed blocks — only apply when algorithms are off.
        Mirror ISP_Start() conditions: gain/colorConv only when AWB disabled. */
     if (!iq->AWBAlgo.enable) {
+        /* Coming from an AWB-driven profile the hardware holds the gains the
+           algorithm computed, not the cached static block: rewrite them
+           regardless of the cache diff. */
+        aicam_bool_t awb_was_on = (cached->AWBAlgo.enable != 0U) ? AICAM_TRUE : AICAM_FALSE;
         if (iq->ispGainStatic.enable &&
-            memcmp(&iq->ispGainStatic, &cached->ispGainStatic, sizeof(iq->ispGainStatic)) != 0) {
+            (awb_was_on || memcmp(&iq->ispGainStatic, &cached->ispGainStatic, sizeof(iq->ispGainStatic)) != 0)) {
             ISP_SVC_ISP_SetGain(hIsp, &iq->ispGainStatic);
             cached->ispGainStatic = iq->ispGainStatic;
         }
         if (iq->colorConvStatic.enable &&
-            memcmp(&iq->colorConvStatic, &cached->colorConvStatic, sizeof(iq->colorConvStatic)) != 0) {
+            (awb_was_on || memcmp(&iq->colorConvStatic, &cached->colorConvStatic, sizeof(iq->colorConvStatic)) != 0)) {
             ISP_SVC_ISP_SetColorConv(hIsp, &iq->colorConvStatic);
             cached->colorConvStatic = iq->colorConvStatic;
         }
-        cached->AWBAlgo.enable = 0;
+        /* Keep the curve in step with the profile (the manual white-balance
+           reference modes read it from the cache); the algorithm stays
+           stopped because enable comes in cleared. */
+        cached->AWBAlgo = iq->AWBAlgo;
+    } else if (!cached->AWBAlgo.enable) {
+        /* AWB off -> on (IR night / grayscale -> color profile): copy the
+           FULL AWB configuration from the incoming color profile before
+           re-enabling the algorithm. Three things must be synced:
+           1. cached->AWBAlgo = iq->AWBAlgo — the AWB curve data (reference
+              color temps, per-point gains and CCM coefficients). The NIGHT
+              profile stores grayscale coefficients in the AWB curve; if the
+              cache keeps them, the re-enabled AWB reads NIGHT's curve and
+              writes grayscale CCM even in color mode — the image stays
+              black-and-white after a NIGHT-mode reboot (field-verified:
+              only "set NIGHT + power cycle + switch to DAY" triggered it).
+           2. cached->ispGainStatic / colorConvStatic — so a later switch
+              back to an AWB-off profile sees the correct diff baseline.
+           3. ISP_SetWBRefMode — re-enables the algorithm; the middleware
+              state machine re-initializes on the next frame and now reads
+              the COLOR curve from the synced cache. */
+        cached->AWBAlgo = iq->AWBAlgo;   /* full curve sync, sets enable=1 */
+        cached->ispGainStatic = iq->ispGainStatic;
+        cached->colorConvStatic = iq->colorConvStatic;
+        ISP_SetWBRefMode(hIsp, 1, 0);    /* trigger AWB re-init */
+    } else if (camera_awb_curve_differ(&iq->AWBAlgo, &cached->AWBAlgo)) {
+        /* AWB on -> on with a different curve (two color profiles): the
+           algorithm copied its curve at ISP_AWB_Init(), so updating the
+           cache alone is not seen. ISP_AWB_ENABLE_RECONFIGURE makes its next
+           process call re-run ISP_AWB_Init() on the synced cache and apply
+           the new gains/CCM. */
+        cached->AWBAlgo = iq->AWBAlgo;
+        cached->AWBAlgo.enable = ISP_AWB_ENABLE_RECONFIGURE;
+        cached->ispGainStatic = iq->ispGainStatic;
+        cached->colorConvStatic = iq->colorConvStatic;
     }
 
     if (memcmp(&iq->AECAlgo.exposureCompensation, &cached->AECAlgo.exposureCompensation,
@@ -716,6 +561,29 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
         ISP_SetAECState(hIsp, iq->AECAlgo.enable);
         cached->AECAlgo.enable = iq->AECAlgo.enable;
     }
+    /* Anti-flicker frequency is read from the cache on every AE pass. */
+    cached->AECAlgo.antiFlickerFreq = iq->AECAlgo.antiFlickerFreq;
+
+    /* Sensor-level static gain/exposure: only while AEC is off (ISP_Start
+       condition), non-zero values only. */
+    if (!iq->AECAlgo.enable) {
+        if (iq->sensorGainStatic.gain != 0U && iq->sensorGainStatic.gain != cached->sensorGainStatic.gain) {
+            ISP_SVC_Sensor_SetGain(hIsp, &iq->sensorGainStatic);
+        }
+        if (iq->sensorExposureStatic.exposure != 0U &&
+            iq->sensorExposureStatic.exposure != cached->sensorExposureStatic.exposure) {
+            ISP_SVC_Sensor_SetExposure(hIsp, &iq->sensorExposureStatic);
+        }
+    }
+    cached->sensorGainStatic = iq->sensorGainStatic;
+    cached->sensorExposureStatic = iq->sensorExposureStatic;
+
+    /* Software-only parameters: the bad-pixel algorithm, the AE statistics
+       delay and the lux estimator read these straight from the cache on
+       every pass — syncing the cache IS applying them. */
+    cached->badPixelAlgo = iq->badPixelAlgo;
+    cached->sensorDelay = iq->sensorDelay;
+    cached->luxRef = iq->luxRef;
 
     return AICAM_OK;
 }
@@ -809,7 +677,7 @@ static int DCMIPP_Pipe1Init(camera_t *camera)
     dcmipp_conf.output_bpp = camera->pipe1_param.bpp;
     dcmipp_conf.mode = CMW_Aspect_ratio_manual_roi;
     dcmipp_conf.enable_swap = 0;
-    dcmipp_conf.enable_gamma_conversion = 0;
+    dcmipp_conf.enable_gamma_conversion = -1;
     CAM_InitCropConfig(&dcmipp_conf.manual_conf, camera);
     ret = CMW_CAMERA_SetPipeConfig(DCMIPP_PIPE1, &dcmipp_conf, &hw_pitch);
     if(ret != HAL_OK || hw_pitch != dcmipp_conf.output_width * dcmipp_conf.output_bpp){
@@ -829,8 +697,16 @@ static int DCMIPP_Pipe2Init(camera_t *camera)
     dcmipp_conf.output_format = camera->pipe2_param.format;
     dcmipp_conf.output_bpp = camera->pipe2_param.bpp;
     dcmipp_conf.mode = CMW_Aspect_ratio_manual_roi;
-    dcmipp_conf.enable_swap = 1;
-    dcmipp_conf.enable_gamma_conversion = 0;
+    /* Byte swap is only meaningful for the packed-RGB888 pipe2 format
+     * (yields B-G-R bytes the downstream chain is calibrated against). The
+     * product pipe2 format is RGB565 - swap OFF (swap was cleared of any
+     * role in the write-contention corruption either way). */
+    dcmipp_conf.enable_swap =
+        (camera->pipe2_param.format == DCMIPP_PIXEL_PACKER_FORMAT_RGB888_YUV444_1) ? 1 : 0;
+    /* -1: leave per-pipe gamma to ISP_SVC_ISP_SetGamma (both pipes).
+    Passing 0 would DisableGammaConversion here and desync Pipe2 after
+    model reload, because camera_start no longer re-runs ISP_Start. */
+    dcmipp_conf.enable_gamma_conversion = -1;
     CAM_InitCropConfig(&dcmipp_conf.manual_conf, camera);
     ret = CMW_CAMERA_SetPipeConfig(DCMIPP_PIPE2, &dcmipp_conf, &hw_pitch);
     if(ret != HAL_OK || hw_pitch != dcmipp_conf.output_width * dcmipp_conf.output_bpp){
@@ -844,25 +720,33 @@ static int DCMIPP_IpPlugInit(DCMIPP_HandleTypeDef *hdcmipp)
     DCMIPP_IPPlugConfTypeDef ipplug_conf = { 0 };
     int ret;
 
+    /* STM32N6 RM0486 / AN6211 IP-Plug mapping (5 KB = 640 x 8-byte words):
+     *   CLIENT2 = PIPE1 (main RGB/Y pipe)
+     *   CLIENT5 = PIPE2 (ancillary/aux RGB pipe)
+     * Previously CLIENT5 only received 80 words (640 B) and WLRURatio=0 (1:16
+     * vs CLIENT2), which fit a 256px RGB565 line (512 B) but overflowed on a
+     * 480px RGB565 line (960 B) around x=338 under concurrent 4MP PIPE1 load.
+     * Give CLIENT5 192 words (1536 B, covers 480px RGB565/RGB888, 128B-aligned)
+     * and 3:1 arbitration (12:4) while keeping 448 words (3584 B) for PIPE1. */
     ipplug_conf.MemoryPageSize = DCMIPP_MEMORY_PAGE_SIZE_256BYTES;
 
-    ipplug_conf.Client = DCMIPP_CLIENT2; /* aux pipe */
+    ipplug_conf.Client = DCMIPP_CLIENT2; /* PIPE1 (main RGB/Y pipe) */
     ipplug_conf.Traffic = DCMIPP_TRAFFIC_BURST_SIZE_128BYTES;
     ipplug_conf.MaxOutstandingTransactions = DCMIPP_OUTSTANDING_TRANSACTION_NONE;
     ipplug_conf.DPREGStart = 0;
-    ipplug_conf.DPREGEnd = 559; /* (4480 bytes / one line) */
-    ipplug_conf.WLRURatio = 15; /* 16 parts of BW */
+    ipplug_conf.DPREGEnd = 447; /* 448 words = 3584 bytes (28 x 128B) */
+    ipplug_conf.WLRURatio = 11; /* 12 parts of BW */
     ret = HAL_DCMIPP_SetIPPlugConfig(hdcmipp, &ipplug_conf);
     if(ret != HAL_OK){
         return CMW_ERROR_WRONG_PARAM;
     }
 
-    ipplug_conf.Client = DCMIPP_CLIENT5; /* main rgb pipe */
+    ipplug_conf.Client = DCMIPP_CLIENT5; /* PIPE2 (ancillary/aux RGB pipe) */
     ipplug_conf.Traffic = DCMIPP_TRAFFIC_BURST_SIZE_128BYTES;
-    ipplug_conf.MaxOutstandingTransactions = DCMIPP_OUTSTANDING_TRANSACTION_3;
-    ipplug_conf.DPREGStart = 560;
-    ipplug_conf.DPREGEnd = 639;
-    ipplug_conf.WLRURatio = 0; /* 1 parts of BW */
+    ipplug_conf.MaxOutstandingTransactions = DCMIPP_OUTSTANDING_TRANSACTION_NONE;
+    ipplug_conf.DPREGStart = 448;
+    ipplug_conf.DPREGEnd = 639; /* 192 words = 1536 bytes (12 x 128B) */
+    ipplug_conf.WLRURatio = 3;  /* 4 parts of BW */
     ret = HAL_DCMIPP_SetIPPlugConfig(hdcmipp, &ipplug_conf);
     if(ret != HAL_OK){
         return CMW_ERROR_WRONG_PARAM;
@@ -960,13 +844,18 @@ static void main_pipe_frame_event()
         }else{
             buffer_release_isr(buffer, &g_camera.pipe1_dq);
         }
-    }else if(buffer1 != NULL && buffer1->data != NULL){
+    }else if(buffer1 != NULL && buffer1->data != NULL && buffer1->state == BUFFER_READY){
         /*
          * buffer1 was marked BUFFER_READY above but the DCMIPP is about to
          * DMA into it; demote it so it cannot be handed out mid-write. Only
          * when buffer == NULL: otherwise buffer_acquire already promoted a
          * different buffer, and a second PROCESSING buffer would break
          * find_processing_buffer.
+         * STATE GUARD: a consumer may have grabbed buffer1 (IN_USE) between
+         * the set_ready above and here - DMAing into a held buffer is exactly
+         * the tearing the dual-snapshot forensics caught (97% of the frame
+         * replaced while the pipeline thread was dumping). If it was taken,
+         * DROP this frame instead of tearing a consumer's buffer.
          */
         if (buffer == NULL)
             buffer1->state = BUFFER_PROCESSING;
@@ -985,6 +874,17 @@ static void ancillary_pipe_frame_event()
     pipe_buffer_t *buffer,*buffer1;
     int ret;
     bool frame_is_valid = (g_camera.skip_frame_counter == 0);
+
+
+    /* The shared startup skip counter is normally burned by PIPE1's frame
+     * events. With PIPE1 fully stopped (EXPERIMENT C), pipe2 must burn it
+     * itself or skip never reaches 0 and every pipe2 frame is discarded as
+     * an invalid startup frame - no buffer is ever published and the preview
+     * starves. Guarded on pipe1 being stopped so normal dual-pipe mode keeps
+     * the exact original skip pacing. */
+    if (g_camera.state.pipe1_state != PIPE_START && g_camera.skip_frame_counter > 0){
+        g_camera.skip_frame_counter--;
+    }
 
     // check pipe state and buffer validity
     if(g_camera.pipe2_buffer == NULL || g_camera.state.pipe2_state != PIPE_START){
@@ -1013,8 +913,9 @@ static void ancillary_pipe_frame_event()
         }else{
             buffer_release_isr(buffer, &g_camera.pipe2_dq);
         }
-    }else if(buffer1 != NULL && buffer1->data != NULL){
-        /* Same demote as main_pipe_frame_event above. */
+    }else if(buffer1 != NULL && buffer1->data != NULL && buffer1->state == BUFFER_READY){
+        /* Same demote as main_pipe_frame_event above, incl. the IN_USE
+         * guard: never DMA into a buffer a consumer already holds. */
         if (buffer == NULL)
             buffer1->state = BUFFER_PROCESSING;
         ret = HAL_DCMIPP_PIPE_SetMemoryAddress(CMW_CAMERA_GetDCMIPPHandle(), DCMIPP_PIPE2,
@@ -1048,11 +949,6 @@ int CMW_CAMERA_PIPE_VsyncEventCallback(uint32_t pipe)
   if (pipe == DCMIPP_PIPE1) {
     g_camera.current_frame_id++;
     app_main_pipe_vsync_event();
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-    ISP_IncMainFrameId(&hIsp);
-    ISP_GatherStatistics(&hIsp);
-    ISP_OutputMeta(&hIsp);
-#endif
   }
     
   return HAL_OK;
@@ -1107,26 +1003,6 @@ static int pipe_start_common(camera_t *camera, uint32_t pipe_id, pipe_buffer_t *
         
         buffer = buffer_acquire(*pipe_buffer, pipe_param->buffer_nb, dq);
         if(buffer != NULL){
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-            if (pipe_id == DCMIPP_PIPE2) {
-                #ifdef ISP_ENABLE_UVC
-                    /* Define the preview size and fps for the UVC streaming */
-                    usb_uvc_init(pipe_param->width, pipe_param->height, pipe_param->fps);
-                #endif
-            
-                if(!isp_is_init){
-                    (void) ISP_IQParamCacheInit; /* unused */
-                    ret = ISP_Init(&hIsp, &hcamera_dcmipp, 0, &appliHelpers, &camera->isp_iq_param);
-                    if (ret) LOG_DRV_ERROR("ISP_Init error: %d\r\n", ret);
-                    isp_is_init = 1;
-                }
-                if(!isp_is_start){
-                    ret = ISP_Start(&hIsp);
-                    if (ret) LOG_DRV_ERROR("ISP start failed: %d\r\n", ret);
-                    isp_is_start = 1;
-                }
-            }
-#endif
             camera->skip_frame_counter = camera->startup_skip_frames;
             // clear possible residual hardware error flags before startup
             DCMIPP_HandleTypeDef *hdcmipp = CMW_CAMERA_GetDCMIPPHandle();
@@ -1297,10 +1173,12 @@ static int camera_start(void *priv)
         return AICAM_OK;
     }
 
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
     // Set ISP initialization parameters before starting camera
     CMW_CAMERA_SetISPInitParam(&camera->isp_iq_param);
-#endif
+    /* QS fast wake: hand the AE restart state to the middleware so AEC init
+     * resumes from the last convergent exposure/gain instead of the black
+     * frame (seeded from NVS "ae_state" by the snapshot thread). */
+    (void)CMW_CAMERA_EnableRestartState(&s_ae_restart_state);
 
     if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE1_BIT) != 0){
         ret = pipe1_start(camera);
@@ -1364,6 +1242,22 @@ static void cameraProcess(void *argument)
 #if CAMERA_TASK_DELAY_MS > 0
     osDelay(CAMERA_TASK_DELAY_MS);
 #endif
+    /* IR-CUT homing edge (IR boards): the filter driver is edge-driven and
+     * its lens position is unknown after power-up. The pin was claimed at
+     * the strap level (HIGH = day, no edge) in camera_init; pulling it LOW
+     * here is the one deterministic edge — it homes the new (inverted)
+     * filter into the NIGHT position, the boot default. The sensor rail was
+     * enabled in camera_init a moment ago: give it a short stabilization
+     * delay first so the edge cannot precede driver power-up (review
+     * feedback). The LOW level then persists through the whole CAM_Init
+     * sensor bring-up (settle window), and the system boots in NIGHT mode
+     * by default. */
+    const aicam_bool_t ircut_home =
+        (board_is_ir() == AICAM_TRUE) && (s_ircut_state != 0xFFU);
+    if (ircut_home) {
+        osDelay(10); /* sensor-rail stabilization before the homing edge */
+        camera_ircut_write(1U); /* LOW = night: the homing edge */
+    }
     ret = CAM_Init(camera);
     // printf("camera init end, %lu ms\r\n", HAL_GetTick());
     if(ret != CMW_ERROR_NONE){
@@ -1372,42 +1266,14 @@ static void cameraProcess(void *argument)
         osThreadExit();
         return;
     }
+    if (ircut_home) s_ircut_state = 1U; /* homed to NIGHT — LOW stays as the boot default */
     camera->is_init = true;
     osSemaphoreRelease(camera->sem_init);
     while (camera->is_init) {
         if (osSemaphoreAcquire(camera->sem_isp, CAMERA_ISP_SEM_TIMEOUT_MS) == osOK) {
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-            if (isp_is_start) {
-            #ifdef ISP_ENABLE_UVC
-                /* When UVC is enabled, just fetch latest PIPE2 frame and notify
-                 * UVC task. Conversion and usb_uvc_show_frame are done in the
-                 * dedicated UVC thread. */
-                if (g_camera.dev != NULL &&
-                    g_camera.state.pipe2_state == PIPE_START &&
-                    g_uvc_ctx.sem != NULL &&
-                    g_uvc_ctx.pipe2_buf == NULL) {
-                    uint8_t *pipe2_buf = NULL;
-                    int buf_size = device_ioctl(g_camera.dev,
-                                                CAM_CMD_GET_PIPE2_BUFFER,
-                                                (uint8_t *)&pipe2_buf, 0);
-
-                    if (buf_size > 0 && pipe2_buf != NULL) {
-                        g_uvc_ctx.pipe2_buf = pipe2_buf;
-                        g_uvc_ctx.pipe2_size = buf_size;
-                        osSemaphoreRelease(g_uvc_ctx.sem);
-                    }
-                }
-            #endif
-                ret = ISP_BackgroundProcess(&hIsp);
-                if (ret != ISP_OK) {
-                    LOG_DRV_ERROR("ISP background process failed: %d\r\n", ret);
-                }
-            }
-#else
             //osMutexAcquire(camera->mtx_id, osWaitForever);
             CMW_CAMERA_Run();
             //osMutexRelease(camera->mtx_id);
-#endif
         }
         // if (g_camera.current_frame_id % 30 == 0) {
         //     printf("id: %ld\r\n", g_camera.current_frame_id);
@@ -1701,11 +1567,12 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             break;
 
         case CAM_CMD_RETURN_PIPE1_BUFFER:
-            if(camera->state.pipe1_state != PIPE_START){
+            if (camera->state.pipe1_state != PIPE_START){
                 ret = AICAM_ERROR_NOT_FOUND;
                 break;
             }
             // printf("Return PIPE1 buffer: 0x%p, osThreadGetId: 0x%p\r\n", ubuf, osThreadGetId());
+            ret = AICAM_ERROR_NOT_FOUND; /* caller can fall back to the other pipe's pool */
             for (i = 0; i < camera->pipe1_param.buffer_nb; ++i) {
                 if (camera->pipe1_buffer[i].data == ubuf) {
                     camera->pipe1_buffer[i].return_count++;
@@ -1719,11 +1586,12 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             break;
 
         case CAM_CMD_RETURN_PIPE2_BUFFER:
-            if(camera->state.pipe2_state != PIPE_START){
+            if (camera->state.pipe2_state != PIPE_START){
                 ret = AICAM_ERROR_NOT_FOUND;
                 break;
             }
             // printf("Return PIPE2 buffer: 0x%p, osThreadGetId: 0x%p\r\n", ubuf, osThreadGetId());
+            ret = AICAM_ERROR_NOT_FOUND; /* caller can fall back to the other pipe's pool */
             for (i = 0; i < camera->pipe2_param.buffer_nb; ++i) {
                 if (camera->pipe2_buffer[i].data == ubuf) {
                     camera->pipe2_buffer[i].return_count++;
@@ -1908,6 +1776,41 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
             memcpy(ubuf, &camera->state, sizeof(camera_state_t));
             ret = AICAM_OK;
             break;
+
+        case CAM_CMD_IRCUT_SET:
+            /* IR-CUT filter (IR boards). Powered by the sensor rail this
+               component holds since camera_init; this ioctl waits for the
+               camera init semaphore, so the boot homing edge in
+               cameraProcess has already established a deterministic
+               position (NIGHT by default with the new filter). The driver
+               acts on level CHANGES only — write on
+               an actual change, skip same-level commands. */
+            if (ubuf == NULL) {
+                ret = AICAM_ERROR_INVALID_PARAM;
+                break;
+            }
+            if (s_ircut_state == 0xFFU) {
+                ret = AICAM_ERROR_NOT_SUPPORTED;
+                break;
+            }
+            {
+                uint8_t night = (*ubuf != 0U) ? 1U : 0U;
+                if (s_ircut_state != night) {
+                    camera_ircut_write(night);
+                    s_ircut_state = night;
+                }
+                /* else: same level — already in position, no edge needed. */
+            }
+            break;
+
+        case CAM_CMD_IRCUT_GET:
+            if (ubuf == NULL) {
+                ret = AICAM_ERROR_INVALID_PARAM;
+                break;
+            }
+            *ubuf = s_ircut_state;
+            ret = AICAM_OK;
+            break;
         default:
             ret = AICAM_ERROR_NOT_SUPPORTED;
             break;
@@ -1975,6 +1878,45 @@ static int camera_init(void *priv)
     camera->pwr_handle = pwr_manager_get_handle(PWR_SENSOR_NAME);
     pwr_manager_acquire(camera->pwr_handle);
 
+    /* Motion-blur suppression (image config exposure_cap_us, NVS "img_exp_cap"):
+     * BEST-EFFORT early apply. camera_init runs in boot Step 3 while
+     * json_config initializes in Step 4, so this read usually fails and the
+     * override stays at the default. Quick snapshot reads the NVS key itself
+     * before AE restart. Device service reapplies it for normal streaming. */
+    {
+        image_config_t img_cfg;
+        if (json_config_get_device_service_image_config(&img_cfg) == AICAM_OK) {
+            CMW_OS04C10_SetExposureCapOverride(img_cfg.exposure_cap_us);
+        } else {
+            CMW_OS04C10_SetExposureCapOverride(0U); /* config unavailable: default */
+        }
+    }
+
+    /* IR-CUT filter (IR boards, PE9) belongs to this component: its driver
+     * chip is powered from the sensor rail acquired just above, so claiming
+     * the pin here guarantees every CAM_CMD_IRCUT_SET write is powered —
+     * day/night switching, sleep-wake captures and the CLI all go through
+     * the camera ioctl. Standard boards never register the pin.
+     *
+     * Claim at HIGH (the board strap holds the pin HIGH anyway, so claiming
+     * at that level creates no edge while the sensor rail is still ramping):
+     * with the new (inverted) filter HIGH = day. cameraProcess then issues
+     * the one deterministic falling edge (LOW = night) as the boot default
+     * once the rail has stabilized. */
+    if (board_is_ir() == AICAM_TRUE) {
+        GPIO_InitTypeDef gpio = {0};
+        __HAL_RCC_GPIOE_CLK_ENABLE();
+        gpio.Pin = IR_CUT_A_Pin;
+        gpio.Mode = GPIO_MODE_OUTPUT_PP;
+        gpio.Pull = GPIO_NOPULL;
+        gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+        HAL_GPIO_Init(IR_CUT_A_GPIO_Port, &gpio);
+        HAL_GPIO_WritePin(IR_CUT_A_GPIO_Port, IR_CUT_A_Pin, GPIO_PIN_SET);
+        s_ircut_state = 0U; /* day — matches the HIGH level (new polarity) */
+    } else {
+        s_ircut_state = 0xFFU; /* not available on this board */
+    }
+
     camera->pipe1_param.width = PIPE1_DEFAULT_WIDTH;
     camera->pipe1_param.height = PIPE1_DEFAULT_HEIGHT;
     camera->pipe1_param.format = PIPE1_DEFAULT_FORMAT;
@@ -2003,17 +1945,6 @@ static int camera_init(void *priv)
 
     camera->device_ctrl_pipe = CAMERA_CTRL_PIPE1_BIT | CAMERA_CTRL_PIPE2_BIT;
     camera->camera_processId = osThreadNew(cameraProcess, camera, &cameraTask_attributes);
-#ifdef ISP_ENABLE_UVC
-    g_uvc_ctx.sem = osSemaphoreNew(1, 0, NULL);
-    if (g_uvc_ctx.sem != NULL) {
-        const osThreadAttr_t uvcTask_attributes = {
-            .name = "uvcSendTask",
-            .priority = (osPriority_t)osPriorityBelowNormal,
-            .stack_size = 2 * 1024
-        };
-        g_uvc_ctx.thread_id = osThreadNew(uvcSendTask, NULL, &uvcTask_attributes);
-    }
-#endif
     return 0;
 }
 
@@ -2032,21 +1963,6 @@ static int camera_deinit(void *priv)
         camera->camera_processId = NULL;
     }
 
-#ifdef ISP_ENABLE_UVC
-    if (g_uvc_ctx.thread_id != NULL) {
-        osThreadTerminate(g_uvc_ctx.thread_id);
-        g_uvc_ctx.thread_id = NULL;
-    }
-    if (g_uvc_ctx.sem != NULL) {
-        osSemaphoreDelete(g_uvc_ctx.sem);
-        g_uvc_ctx.sem = NULL;
-    }
-    if (uvc_frame_buf != NULL) {
-        hal_mem_free(uvc_frame_buf);
-        uvc_frame_buf = NULL;
-        uvc_frame_buf_size = 0;
-    }
-#endif
 
     if (camera->pwr_handle != 0) {
         pwr_manager_release(camera->pwr_handle);
@@ -2235,15 +2151,6 @@ void camera_free_unshared_buffer(uint8_t *buffer)
     hal_mem_free(buffer);
 }
 
-#ifdef ISP_MW_TUNING_TOOL_SUPPORT
-ISP_HandleTypeDef* camera_get_isp_handle(void)
-{
-    if (isp_is_init) {
-        return &hIsp;
-    }
-    return NULL;
-}
-#else
 ISP_HandleTypeDef* camera_get_isp_handle(void)
 {
     if (g_camera.is_init == false || (g_camera.state.pipe2_state != PIPE_START && g_camera.state.pipe1_state != PIPE_START)) {
@@ -2252,4 +2159,3 @@ ISP_HandleTypeDef* camera_get_isp_handle(void)
     }
     return CMW_CAMERA_GetISPHandle();
 }
-#endif

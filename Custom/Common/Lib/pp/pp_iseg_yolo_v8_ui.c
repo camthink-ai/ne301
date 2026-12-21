@@ -58,18 +58,73 @@ typedef struct {
 } pp_iseg_yolo_v8_ui_params_t;
 
 /*
-Example JSON configuration:
+Example JSON configuration (256 input => prototype 64x64):
 "postprocess_params": {
   "num_classes": 80,
   "class_names": ["person", "bicycle", "car", ...],
   "confidence_threshold": 0.5,
   "iou_threshold": 0.45,
   "max_detections": 100,
-  "total_boxes": 8400,
-  "mask_size": 32,
+  "total_boxes": 1344,
+  "mask_size": 64,
   "num_masks": 32
 }
 */
+
+/* Prefer mem_shape (user-facing layout) when present, else compiler shape. */
+static const uint32_t *iseg_buf_shape(const LL_Buffer_InfoTypeDef *buf, uint16_t *ndims_out)
+{
+    if (buf->mem_shape != NULL && buf->mem_ndims >= 3) {
+        *ndims_out = buf->mem_ndims;
+        return buf->mem_shape;
+    }
+    if (buf->shape != NULL && buf->ndims >= 3) {
+        *ndims_out = buf->ndims;
+        return buf->shape;
+    }
+    *ndims_out = 0;
+    return NULL;
+}
+
+/* Prototype mask is square HxW with nb_masks channels:
+   NHWC [N,H,W,C] or NCHW [N,C,H,W]. Returns 1 on match. */
+static int iseg_parse_mask_shape(const uint32_t *sh, uint16_t ndims,
+                                 int32_t *size_masks, int32_t *nb_masks)
+{
+    if (sh == NULL || ndims < 4) {
+        return 0;
+    }
+    if (sh[1] == sh[2] && sh[1] > 1U && sh[3] > 1U) {
+        /* NHWC */
+        *size_masks = (int32_t)sh[1];
+        *nb_masks = (int32_t)sh[3];
+        return 1;
+    }
+    if (sh[2] == sh[3] && sh[2] > 1U && sh[1] > 1U) {
+        /* NCHW */
+        *size_masks = (int32_t)sh[2];
+        *nb_masks = (int32_t)sh[1];
+        return 1;
+    }
+    return 0;
+}
+
+/* Detection tensor is channel-first [N, C, boxes, ...] with
+   C = 4 + nb_classes + nb_masks. */
+static int iseg_parse_det_shape(const uint32_t *sh, uint16_t ndims,
+                                int32_t *det_channels, int32_t *nb_boxes)
+{
+    if (sh == NULL || ndims < 3) {
+        return 0;
+    }
+    if (sh[1] >= 5U && sh[2] > 1U && sh[1] != sh[2]) {
+        *det_channels = (int32_t)sh[1];
+        *nb_boxes = (int32_t)sh[2];
+        return 1;
+    }
+    return 0;
+}
+
 static int32_t init(const char *json_str, void **pp_params, void *nn_inst)
 {
     pp_iseg_yolo_v8_ui_params_t *pp_ctx = (pp_iseg_yolo_v8_ui_params_t *)hal_mem_alloc_any(sizeof(pp_iseg_yolo_v8_ui_params_t));
@@ -79,37 +134,64 @@ static int32_t init(const char *json_str, void **pp_params, void *nn_inst)
     memset(pp_ctx, 0, sizeof(pp_iseg_yolo_v8_ui_params_t));
 
     iseg_yolov8_pp_static_param_t *params = &pp_ctx->core;
-    
-    // Get quantization parameters from NN instance (for int8 models)
+
+    /* Shape-derived values (0 = unknown). Tensor shape wins over JSON when set. */
+    int32_t shape_size_masks = 0;
+    int32_t shape_nb_masks = 0;
+    int32_t shape_nb_boxes = 0;
+    int32_t shape_det_channels = 0;
+
+    /* Defaults match ST YOLOv8-seg 256 (prototype = input/4 = 64). */
+    params->nb_classes = 80;
+    params->nb_total_boxes = 1344;
+    params->max_boxes_limit = 100;
+    params->conf_threshold = 0.5f;
+    params->iou_threshold = 0.45f;
+    params->size_masks = 64;
+    params->nb_masks = 32;
+    params->nb_detect = 0;
+    pp_ctx->det_output_index = 1;
+    pp_ctx->mask_output_index = 0;
+
     NN_Instance_TypeDef *NN_Instance = (NN_Instance_TypeDef *)nn_inst;
     if (NN_Instance != NULL) {
         const LL_Buffer_InfoTypeDef *buffers_info = ll_aton_reloc_get_output_buffers_info(NN_Instance, 0);
 
-        /* ATON orders output buffers by internal ID, which may differ from
-           TFLite export order. Detect by shape:
-           - Detection: shape[1] = 4(bbox) + nb_classes + nb_mask_coeff
-           - Mask: shape[1] = mask_spatial_dim (height of [1,H,W,32]) */
-#define ISEG_DET_CHANNELS   116   /* 4 bbox + 80 classes + 32 mask coefficients */
-#define ISEG_MASK_SPATIAL   64    /* 64x64 prototype mask height */
-        if (buffers_info == NULL) {
-            pp_ctx->det_output_index = 1;
-            pp_ctx->mask_output_index = 0;
-        } else {
-            int det_idx = -1, mask_idx = -1;
+        /* ATON output order may differ from TFLite export order. Identify by
+           shape: square spatial tensor = prototype masks; the other = detections.
+           ST library expects channel-first [channels, boxes] for detections. */
+        if (buffers_info != NULL) {
+            int det_idx = -1;
+            int mask_idx = -1;
+
             for (int i = 0; i < 2; i++) {
-                if (buffers_info[i].shape != NULL && buffers_info[i].shape[1] == ISEG_DET_CHANNELS) {
-                    det_idx = i;
-                    mask_idx = 1 - i;
-                } else if (buffers_info[i].shape != NULL && buffers_info[i].shape[1] == ISEG_MASK_SPATIAL) {
+                uint16_t ndims = 0;
+                const uint32_t *sh = iseg_buf_shape(&buffers_info[i], &ndims);
+                int32_t sm = 0, nm = 0, dc = 0, nb = 0;
+
+                if (iseg_parse_mask_shape(sh, ndims, &sm, &nm)) {
                     mask_idx = i;
-                    det_idx = 1 - i;
+                    shape_size_masks = sm;
+                    shape_nb_masks = nm;
+                } else if (iseg_parse_det_shape(sh, ndims, &dc, &nb)) {
+                    det_idx = i;
+                    shape_det_channels = dc;
+                    shape_nb_boxes = nb;
                 }
             }
-            /* Fallback: assume TFLite order if shape detection fails */
-            if (det_idx < 0) { det_idx = 1; mask_idx = 0; }
 
-            pp_ctx->det_output_index = det_idx;
-            pp_ctx->mask_output_index = mask_idx;
+            if (mask_idx >= 0 && det_idx < 0) {
+                det_idx = 1 - mask_idx;
+            } else if (det_idx >= 0 && mask_idx < 0) {
+                mask_idx = 1 - det_idx;
+            } else if (det_idx < 0 && mask_idx < 0) {
+                /* Fallback: TFLite export order (masks, detections). */
+                det_idx = 1;
+                mask_idx = 0;
+            }
+
+            pp_ctx->det_output_index = (uint8_t)det_idx;
+            pp_ctx->mask_output_index = (uint8_t)mask_idx;
 
             if (buffers_info[det_idx].scale != NULL) {
                 params->raw_output_scale = *(buffers_info[det_idx].scale);
@@ -119,28 +201,28 @@ static int32_t init(const char *json_str, void **pp_params, void *nn_inst)
                 params->mask_raw_output_scale = *(buffers_info[mask_idx].scale);
                 params->mask_raw_output_zero_point = *(buffers_info[mask_idx].offset);
             }
+
+            /* Fill shape fields for the peer buffer if only one side matched. */
+            if (shape_size_masks == 0) {
+                uint16_t ndims = 0;
+                const uint32_t *sh = iseg_buf_shape(&buffers_info[mask_idx], &ndims);
+                (void)iseg_parse_mask_shape(sh, ndims, &shape_size_masks, &shape_nb_masks);
+            }
+            if (shape_nb_boxes == 0) {
+                uint16_t ndims = 0;
+                const uint32_t *sh = iseg_buf_shape(&buffers_info[det_idx], &ndims);
+                (void)iseg_parse_det_shape(sh, ndims, &shape_det_channels, &shape_nb_boxes);
+            }
         }
-        /* ST library expects channel-first [channels, boxes] layout (accessed via
-           arr[channel * nb_total_boxes + box]). ATON output is also channel-first,
-           so no transpose needed — pass raw data directly. */
     }
 
-    params->nb_classes = 80;
-    params->nb_total_boxes = 8400;
-    params->max_boxes_limit = 100;
-    params->conf_threshold = 0.5f;
-    params->iou_threshold = 0.45f;
-    params->size_masks = 32;
-    params->nb_masks = 32;
-    params->nb_detect = 0;
-
-    // If JSON is provided, parse and override parameters
+    /* JSON overrides defaults; tensor shape overrides mask/box geometry below. */
     if (json_str != NULL) {
         cJSON *root = cJSON_Parse(json_str);
         if (root != NULL) {
             cJSON *pp = cJSON_GetObjectItemCaseSensitive(root, "postprocess_params");
             if (pp == NULL) {
-                // Compatibility: the input is already a postprocess_params object
+                /* Compatibility: the input is already a postprocess_params object */
                 pp = root;
             }
 
@@ -197,39 +279,71 @@ static int32_t init(const char *json_str, void **pp_params, void *nn_inst)
             cJSON_Delete(root);
         }
     }
-    
-    // Allocate per-instance output buffers
+
+    /* Tensor geometry is authoritative: wrong JSON mask_size=32 on a 64x64
+       prototype previously produced truncated/garbled masks. */
+    if (shape_size_masks > 0 && params->size_masks != shape_size_masks) {
+        LOG_DRV_WARN("iseg: mask_size JSON=%d overridden by tensor=%d\r\n",
+                     (int)params->size_masks, (int)shape_size_masks);
+        params->size_masks = shape_size_masks;
+    } else if (shape_size_masks > 0) {
+        params->size_masks = shape_size_masks;
+    }
+    if (shape_nb_masks > 0 && params->nb_masks != shape_nb_masks) {
+        LOG_DRV_WARN("iseg: num_masks JSON=%d overridden by tensor=%d\r\n",
+                     (int)params->nb_masks, (int)shape_nb_masks);
+        params->nb_masks = shape_nb_masks;
+    } else if (shape_nb_masks > 0) {
+        params->nb_masks = shape_nb_masks;
+    }
+    if (shape_nb_boxes > 0) {
+        if (params->nb_total_boxes != shape_nb_boxes) {
+            LOG_DRV_WARN("iseg: total_boxes JSON=%d overridden by tensor=%d\r\n",
+                         (int)params->nb_total_boxes, (int)shape_nb_boxes);
+        }
+        params->nb_total_boxes = shape_nb_boxes;
+    }
+    if (shape_det_channels > 0) {
+        int32_t expected = 4 + params->nb_classes + params->nb_masks;
+        if (shape_det_channels != expected) {
+            LOG_DRV_WARN("iseg: det channels=%d expected 4+%d+%d=%d\r\n",
+                         (int)shape_det_channels, (int)params->nb_classes,
+                         (int)params->nb_masks, (int)expected);
+        }
+    }
+
+    /* Allocate per-instance output buffers */
     pp_ctx->iseg_pp_buffer = (iseg_pp_outBuffer_t *)hal_mem_alloc_large(sizeof(iseg_pp_outBuffer_t) * params->max_boxes_limit);
     pp_ctx->iseg_detect_buffer = (iseg_detect_t *)hal_mem_alloc_large(sizeof(iseg_detect_t) * params->max_boxes_limit);
-    
-    // Allocate mask buffers
-    uint32_t mask_size_per_detection = params->size_masks * params->size_masks;
+
+    /* Allocate mask buffers */
+    uint32_t mask_size_per_detection = (uint32_t)params->size_masks * (uint32_t)params->size_masks;
     pp_ctx->iseg_mask_buffer = (uint8_t *)hal_mem_alloc_large(sizeof(uint8_t) * mask_size_per_detection * params->max_boxes_limit);
-    
-    // Allocate scratch buffers for int8 processing
+
+    /* Allocate scratch buffers for int8 processing */
     pp_ctx->scratch_detections_buffer = (iseg_yolov8_pp_scratchBuffer_s8_t *)hal_mem_alloc_large(sizeof(iseg_yolov8_pp_scratchBuffer_s8_t) * params->nb_total_boxes);
     pp_ctx->mask_float_buffer = (float32_t *)hal_mem_alloc_large(sizeof(float32_t) * params->nb_masks);
     pp_ctx->mask_int8_buffer = (int8_t *)hal_mem_alloc_large(sizeof(int8_t) * params->nb_masks * params->nb_total_boxes);
 
     assert(pp_ctx->iseg_pp_buffer != NULL && pp_ctx->iseg_detect_buffer != NULL && pp_ctx->iseg_mask_buffer != NULL);
     assert(pp_ctx->scratch_detections_buffer != NULL && pp_ctx->mask_float_buffer != NULL && pp_ctx->mask_int8_buffer != NULL);
-    
-    // Initialize mask pointers
-    for (size_t i = 0; i < params->max_boxes_limit; i++) {
+
+    /* Initialize mask pointers */
+    for (size_t i = 0; i < (size_t)params->max_boxes_limit; i++) {
         pp_ctx->iseg_pp_buffer[i].pMask = &pp_ctx->iseg_mask_buffer[i * mask_size_per_detection];
         pp_ctx->iseg_detect_buffer[i].mask = &pp_ctx->iseg_mask_buffer[i * mask_size_per_detection];
         pp_ctx->iseg_detect_buffer[i].mask_size = mask_size_per_detection;
     }
-    
-    // Initialize scratch buffer mask pointers
-    for (size_t i = 0; i < params->nb_total_boxes; i++) {
+
+    /* Initialize scratch buffer mask pointers */
+    for (size_t i = 0; i < (size_t)params->nb_total_boxes; i++) {
         pp_ctx->scratch_detections_buffer[i].pMask = &pp_ctx->mask_int8_buffer[i * params->nb_masks];
     }
-    
-    // Set scratch buffer pointers
+
+    /* Set scratch buffer pointers */
     params->pMask = pp_ctx->mask_float_buffer;
     params->pTmpBuff = pp_ctx->scratch_detections_buffer;
-    
+
     iseg_yolov8_pp_reset(params);
     *pp_params = (void *)pp_ctx;
     return AI_ISEG_POSTPROCESS_ERROR_NO;

@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
+#include "Core/Data/buffer_mgr.h"
 
 /* ==================== Configuration ==================== */
 
@@ -66,6 +67,129 @@ typedef struct {
 } rtsp_service_ctx_t;
 
 static rtsp_service_ctx_t g_rtsp_ctx;
+
+/* ==================== Async send queue (mirrors the RTMP service) ====================
+ * rtsp_on_frame runs on the ENCODER thread (hub callback); doing socket I/O
+ * there lets one stalled RTSP client stall the whole encode pipeline (and a
+ * bare blocking send() can wedge forever on a full TCP window). Instead the
+ * callback only enqueues a frame copy; a dedicated send task owns all sends
+ * with select()-guarded writes. Queue-full overwrites the OLDEST frame and
+ * flags a drop - consumers then wait for the next keyframe instead of
+ * decoding a broken reference chain (green/smeared screen). */
+#define RTSP_SEND_QUEUE_SIZE        4
+#define RTSP_MAX_FRAME_SIZE         (256*1024)
+#define RTSP_SEND_TASK_STACK_SIZE   (4096*2)
+#define RTSP_SEND_ERROR_LIMIT       5
+
+typedef struct {
+    uint8_t *data;
+    uint32_t size;
+    uint32_t capture_tick;
+    aicam_bool_t is_keyframe;
+    aicam_bool_t valid;
+} rtsp_frame_entry_t;
+
+typedef struct {
+    rtsp_frame_entry_t frames[RTSP_SEND_QUEUE_SIZE];
+    volatile uint32_t head;             /* write position */
+    volatile uint32_t tail;             /* read position */
+    osMutexId_t mutex;
+    osSemaphoreId_t sem_data;
+    uint8_t *frame_buffers[RTSP_SEND_QUEUE_SIZE]; /* lazy aligned allocs */
+    volatile uint8_t dropped;           /* set on overwrite, cleared by task */
+    uint32_t drop_count;
+} rtsp_send_queue_t;
+
+static rtsp_send_queue_t s_send_q;
+static osThreadId_t s_send_task_handle = NULL;
+static uint8_t s_send_task_stack[RTSP_SEND_TASK_STACK_SIZE] AICAM_ALIGN_32;
+/* Send-side staging copy: send_queue_pop hands out a POINTER into the ring
+ * slot - if a slow client keeps the task busy past one ring wrap the
+ * producer overwrites that buffer mid-send and the client decodes a
+ * half-old/half-new frame (flash-back + smear until the next IDR). The
+ * task sends from this private copy instead. */
+static uint8_t s_send_staging[RTSP_MAX_FRAME_SIZE] AICAM_ALIGN_32;
+
+static void rtsp_send_task(void *argument);
+
+static aicam_bool_t send_queue_init(void)
+{
+    memset(&s_send_q, 0, sizeof(s_send_q));
+    s_send_q.mutex = osMutexNew(NULL);
+    s_send_q.sem_data = osSemaphoreNew(RTSP_SEND_QUEUE_SIZE, 0, NULL);
+    if (!s_send_q.mutex || !s_send_q.sem_data) {
+        return AICAM_FALSE;
+    }
+    for (int i = 0; i < RTSP_SEND_QUEUE_SIZE; i++) {
+        s_send_q.frame_buffers[i] = buffer_malloc_aligned(RTSP_MAX_FRAME_SIZE, 32);
+        if (!s_send_q.frame_buffers[i]) {
+            LOG_SVC_ERROR("RTSP: send queue alloc failed (slot %d)", i);
+            return AICAM_FALSE;
+        }
+        s_send_q.frames[i].data = s_send_q.frame_buffers[i];
+    }
+    return AICAM_TRUE;
+}
+
+static void send_queue_deinit(void)
+{
+    for (int i = 0; i < RTSP_SEND_QUEUE_SIZE; i++) {
+        if (s_send_q.frame_buffers[i]) {
+            buffer_free(s_send_q.frame_buffers[i]);
+            s_send_q.frame_buffers[i] = NULL;
+        }
+    }
+    if (s_send_q.sem_data) { osSemaphoreDelete(s_send_q.sem_data); s_send_q.sem_data = NULL; }
+    if (s_send_q.mutex) { osMutexDelete(s_send_q.mutex); s_send_q.mutex = NULL; }
+}
+
+/* Non-blocking; overwrites the OLDEST unread entry when full. */
+static aicam_result_t send_queue_push(const uint8_t *data, uint32_t size,
+                                      aicam_bool_t is_keyframe)
+{
+    if (size > RTSP_MAX_FRAME_SIZE) {
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    if (!s_send_q.mutex || !s_send_q.sem_data) {
+        return AICAM_OK;
+    }
+    osMutexAcquire(s_send_q.mutex, osWaitForever);
+    uint32_t write_pos = s_send_q.head % RTSP_SEND_QUEUE_SIZE;
+    rtsp_frame_entry_t *entry = &s_send_q.frames[write_pos];
+    if (entry->valid) {
+        s_send_q.dropped = 1;
+        s_send_q.drop_count++;
+    }
+    memcpy(entry->data, data, size);
+    entry->size = size;
+    entry->capture_tick = osKernelGetTickCount();
+    entry->is_keyframe = is_keyframe;
+    entry->valid = AICAM_TRUE;
+    s_send_q.head++;
+    osMutexRelease(s_send_q.mutex);
+    osSemaphoreRelease(s_send_q.sem_data);
+    return AICAM_OK;
+}
+
+/* Blocking with timeout; AICAM_ERROR_TIMEOUT when empty. */
+static aicam_result_t send_queue_pop(rtsp_frame_entry_t *out)
+{
+    if (osSemaphoreAcquire(s_send_q.sem_data, 100) != osOK) {
+        return AICAM_ERROR_TIMEOUT;
+    }
+    osMutexAcquire(s_send_q.mutex, osWaitForever);
+    uint32_t read_pos = s_send_q.tail % RTSP_SEND_QUEUE_SIZE;
+    rtsp_frame_entry_t *entry = &s_send_q.frames[read_pos];
+    if (!entry->valid) {
+        osMutexRelease(s_send_q.mutex);
+        return AICAM_ERROR_TIMEOUT;
+    }
+    *out = *entry;
+    entry->valid = AICAM_FALSE;
+    s_send_q.tail++;
+    osMutexRelease(s_send_q.mutex);
+    return AICAM_OK;
+}
 
 /* ==================== Forward Declarations ==================== */
 
@@ -163,6 +287,22 @@ aicam_result_t rtsp_service_start(void)
      * stop, wait for it to exit.  The task closes all sockets itself before
      * returning, so we don't touch any sockets here.  Use polling instead
      * of osThreadJoin to avoid blocking forever if the task is stuck. */
+    if (s_send_task_handle) {
+        LOG_SVC_WARN("RTSP: stale send task found, cleaning up");
+        g_rtsp_ctx.running = AICAM_FALSE;
+        uint32_t wait_start = osKernelGetTickCount();
+        do {
+            osDelay(50);
+            osThreadState_t state = osThreadGetState(s_send_task_handle);
+            if (state == osThreadTerminated || state == osThreadInactive) {
+                break;
+            }
+        } while ((osKernelGetTickCount() - wait_start) < 1500);
+        osThreadTerminate(s_send_task_handle);
+        s_send_task_handle = NULL;
+    }
+    send_queue_deinit();
+
     if (g_rtsp_ctx.server_task_handle) {
         LOG_SVC_WARN("RTSP: stale server task found, cleaning up");
         g_rtsp_ctx.running = AICAM_FALSE;
@@ -308,6 +448,24 @@ bind_ok:
         return AICAM_ERROR;
     }
 
+    /* Async send queue + dedicated send task (frame sends must never run
+     * on the encoder thread - see the queue block above). */
+    if (!send_queue_init()) {
+        LOG_SVC_ERROR("RTSP: send queue init failed");
+        /* streaming won't work, but the control server can still run */
+    } else {
+        osThreadAttr_t send_attr = {
+            .name = "rtsp_send",
+            .stack_size = RTSP_SEND_TASK_STACK_SIZE,
+            .stack_mem = s_send_task_stack,
+            .priority = RTSP_TASK_PRIORITY,
+        };
+        s_send_task_handle = osThreadNew(rtsp_send_task, NULL, &send_attr);
+        if (!s_send_task_handle) {
+            LOG_SVC_ERROR("RTSP: failed to create send task");
+        }
+    }
+
     LOG_SVC_INFO("RTSP service started on port %lu", (unsigned long)g_rtsp_ctx.listen_port);
     return AICAM_OK;
 }
@@ -339,18 +497,51 @@ aicam_result_t rtsp_service_stop(void)
     }
     osMutexRelease(g_rtsp_ctx.mutex);
 
+    /* Wake send task immediately if waiting on empty queue */
+    if (s_send_q.sem_data) {
+        osSemaphoreRelease(s_send_q.sem_data);
+    }
+
+    /* Wait for the send task to exit cleanly, then terminate/delete it so
+     * ThreadX releases its TCB and static stack registration before the next
+     * rtsp_service_start() (omitting osThreadTerminate made every restart
+     * fail with "RTSP: failed to create send task"). */
+    if (s_send_task_handle) {
+        uint32_t wait_start = osKernelGetTickCount();
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - wait_start) < 2500U) {
+            osThreadState_t state = osThreadGetState(s_send_task_handle);
+            if (state == osThreadTerminated || state == osThreadInactive || state == osThreadError) {
+                exited = AICAM_TRUE;
+                break;
+            }
+            osDelay(10);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("RTSP: send task did not exit within 2500ms, force-terminating");
+        }
+        osThreadTerminate(s_send_task_handle);
+        s_send_task_handle = NULL;
+    }
+    send_queue_deinit();
+
     /* Wait for the server task to exit (up to 3 s).
      * The task closes all sockets itself after exiting the select loop,
      * so we must NOT close them here - that would be a double-close. */
     if (g_rtsp_ctx.server_task_handle) {
         uint32_t wait_start = osKernelGetTickCount();
-        do {
-            osDelay(100);
+        aicam_bool_t exited = AICAM_FALSE;
+        while ((osKernelGetTickCount() - wait_start) < 3000U) {
             osThreadState_t state = osThreadGetState(g_rtsp_ctx.server_task_handle);
-            if (state == osThreadTerminated || state == osThreadInactive) {
+            if (state == osThreadTerminated || state == osThreadInactive || state == osThreadError) {
+                exited = AICAM_TRUE;
                 break;
             }
-        } while ((osKernelGetTickCount() - wait_start) < 3000);
+            osDelay(20);
+        }
+        if (!exited) {
+            LOG_SVC_ERROR("RTSP: server task did not exit within 3000ms, force-terminating");
+        }
 
         osThreadTerminate(g_rtsp_ctx.server_task_handle);
         g_rtsp_ctx.server_task_handle = NULL;
@@ -440,10 +631,18 @@ static void rtsp_release_client(rtsp_client_t *client)
     client->session_id[0] = '\0';
     client->nonce[0] = '\0';
     client->client_rtp_port = 0;
+    client->interleaved = AICAM_FALSE;
+    client->interleave_rtp_channel = 0;
+    client->interleave_rtcp_channel = 0;
+    client->send_errors = 0;
+    client->stalled = AICAM_FALSE;
     client->client_rtcp_port = 0;
     client->server_rtp_port = 0;
     client->rtp_seq = 0;
     client->rtp_timestamp = 0;
+    client->rtp_frame_index = 0;
+    client->rtp_ts_last_tick = 0;
+    client->rtp_ts_started = AICAM_FALSE;
 }
 
 static void rtsp_disconnect_client(rtsp_client_t *client)
@@ -489,11 +688,12 @@ aicam_result_t rtsp_service_kick_client(const char *session_id)
     osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
     rtsp_client_t *client = rtsp_find_client_by_session(session_id);
     if (client) {
-        LOG_SVC_INFO("RTSP: Kicking client session=%s", session_id);
-        if (client->tcp_socket >= 0) {
-            close(client->tcp_socket);
-            client->tcp_socket = -1;
-        }
+        LOG_SVC_INFO("RTSP: Kicking client session=%s (deferred release)", session_id);
+        /* Defer close() to rtsp_server_task (the socket owner) — closing a
+         * socket from a foreign thread while server_task is in select() or
+         * send_task is in send() corrupts select_waiting / netconn state. */
+        client->playing = AICAM_FALSE;
+        client->stalled = AICAM_TRUE;
     }
     osMutexRelease(g_rtsp_ctx.mutex);
     return client ? AICAM_OK : AICAM_ERROR_NOT_FOUND;
@@ -514,32 +714,63 @@ static rtsp_client_t* rtsp_find_client_by_session(const char *session_id)
 
 aicam_result_t rtsp_service_allocate_rtp(rtsp_client_t *client)
 {
+    static uint16_t s_next_rtp_port = 50000;
+
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
         LOG_SVC_ERROR("RTSP: Failed to create RTP socket (errno=%d)", errno);
         return AICAM_ERROR;
     }
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = 0;
+    /* Bind to the same local IP the client connected to on TCP so multi-homed
+     * setups (Wi-Fi STA + SoftAP + USB RNDIS) always emit UDP packets with a
+     * source address matching the SETUP Transport header's source=. */
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = INADDR_ANY;
 
-    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        LOG_SVC_ERROR("RTSP: Failed to bind RTP socket (errno=%d)", errno);
-        close(sock);
-        return AICAM_ERROR;
+    if (client->tcp_socket >= 0) {
+        struct sockaddr_in tcp_local;
+        socklen_t tcp_len = sizeof(tcp_local);
+        if (getsockname(client->tcp_socket, (struct sockaddr *)&tcp_local, &tcp_len) == 0) {
+            bind_addr.sin_addr = tcp_local.sin_addr;
+        }
     }
 
-    socklen_t addr_len = sizeof(addr);
-    getsockname(sock, (struct sockaddr *)&addr, &addr_len);
+    /* RFC 3550 §11: RTP port should be even (RTCP = RTP + 1). Try even ports
+     * in 50000..59998 first; fall back to ephemeral port 0 if all busy. */
+    aicam_bool_t bound = AICAM_FALSE;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint16_t port = s_next_rtp_port;
+        s_next_rtp_port += 2;
+        if (s_next_rtp_port >= 60000 || s_next_rtp_port < 50000) {
+            s_next_rtp_port = 50000;
+        }
+        bind_addr.sin_port = htons(port);
+        if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0) {
+            bound = AICAM_TRUE;
+            break;
+        }
+    }
+
+    if (!bound) {
+        bind_addr.sin_port = 0;
+        if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            LOG_SVC_ERROR("RTSP: Failed to bind RTP socket (errno=%d)", errno);
+            close(sock);
+            return AICAM_ERROR;
+        }
+    }
+
+    socklen_t addr_len = sizeof(bind_addr);
+    getsockname(sock, (struct sockaddr *)&bind_addr, &addr_len);
 
     client->rtp_socket = sock;
-    client->server_rtp_port = ntohs(addr.sin_port);
+    client->server_rtp_port = ntohs(bind_addr.sin_port);
 
-    LOG_SVC_INFO("RTSP: RTP socket allocated: sock=%d server_port=%u",
-                 sock, client->server_rtp_port);
+    LOG_SVC_INFO("RTSP: RTP socket allocated: sock=%d local=%s:%u",
+                 sock, inet_ntoa(bind_addr.sin_addr), client->server_rtp_port);
     return AICAM_OK;
 }
 
@@ -548,6 +779,8 @@ aicam_result_t rtsp_service_client_start_play(rtsp_client_t *client)
     osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
     client->playing = AICAM_TRUE;
     client->waiting_for_keyframe = AICAM_TRUE;
+    client->rtp_ts_started = AICAM_FALSE;
+    client->rtp_ts_last_tick = 0;
     osMutexRelease(g_rtsp_ctx.mutex);
     LOG_SVC_INFO("RTSP: Client started playing session=%s (waiting for keyframe)",
                  client->session_id);
@@ -606,6 +839,11 @@ void rtsp_service_get_client_local_ip(rtsp_client_t *client, char *ip_buf, uint3
     } else {
         rtsp_service_get_device_ip(ip_buf, buf_size);
     }
+}
+
+uint16_t rtsp_service_get_listen_port(void)
+{
+    return g_rtsp_ctx.listen_port ? g_rtsp_ctx.listen_port : RTSP_DEFAULT_PORT;
 }
 
 void rtsp_service_get_cached_sps_pps(rtsp_sps_pps_t *sps_pps)
@@ -667,74 +905,140 @@ static aicam_result_t rtsp_on_frame(const video_hub_frame_t *frame, void *user_d
     if (!frame || !frame->data || frame->size == 0) {
         return AICAM_OK;
     }
+    /* Encoder-thread context: enqueue only. A copy here costs ~50us for a
+     * 60KB frame; everything socket-related happens in rtsp_send_task. */
+    return send_queue_push(frame->data, frame->size, frame->is_keyframe);
+}
 
-    static uint32_t frame_log_counter = 0;
-    frame_log_counter++;
+/* Dedicated send task: owns ALL RTP sends (UDP + interleaved TCP) so a
+ * stalled client can never stall the encoder pipeline. select()-guarded
+ * writes with a bounded budget (see rtp_sendto); on failure the client
+ * drops to keyframe-wait (recovery at the next IDR, <=1 s) and repeated
+ * failures release the client entirely. */
+static void rtsp_send_task(void *argument)
+{
+    (void)argument;
+    LOG_SVC_INFO("RTSP: send task started");
+    static uint32_t send_frame_count = 0;
 
-    osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
-
-    /* Count playing clients */
-    uint32_t playing_count = 0;
-    uint32_t waiting_count = 0;
-    for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
-        if (g_rtsp_ctx.clients[i].playing) {
-            playing_count++;
-            if (g_rtsp_ctx.clients[i].waiting_for_keyframe) waiting_count++;
-        }
-    }
-
-    if (playing_count == 0) {
-        osMutexRelease(g_rtsp_ctx.mutex);
-        return AICAM_OK;
-    }
-
-    /* Log first 10 frames, keyframes, and every 100th frame */
-    if (frame_log_counter <= 10 || frame->is_keyframe ||
-        (frame_log_counter % 100) == 0) {
-        LOG_SVC_INFO("RTSP on_frame #%lu: size=%lu key=%d playing=%lu waiting_kf=%lu",
-                     (unsigned long)frame_log_counter,
-                     (unsigned long)frame->size, frame->is_keyframe,
-                     (unsigned long)playing_count, (unsigned long)waiting_count);
-    }
-
-    for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
-        rtsp_client_t *client = &g_rtsp_ctx.clients[i];
-        if (!client->playing) continue;
-
-        /* Skip P-frames for clients waiting for their first keyframe */
-        if (client->waiting_for_keyframe && !frame->is_keyframe) {
+    while (g_rtsp_ctx.running) {
+        rtsp_frame_entry_t entry;
+        if (send_queue_pop(&entry) != AICAM_OK) {
             continue;
         }
 
-        /*
-         * Generate RTP timestamp from frame counter, not from source timestamp.
-         * The encoder's frame->timestamp is in seconds (Unix time), which lacks
-         * sub-second resolution - all frames within the same second would get
-         * the same RTP timestamp, causing VLC to freeze after one frame.
-         * Instead, use a per-client frame counter at 90kHz / 30fps = 3000 ticks/frame.
-         */
-        #define RTP_TS_PER_FRAME    3000    /* 90kHz / 30fps */
-        uint32_t rtp_ts = client->rtp_frame_index * RTP_TS_PER_FRAME;
-        client->rtp_frame_index++;
+        /* Copy out of the ring BEFORE sending (see staging note above). */
+        memcpy(s_send_staging, entry.data, entry.size);
+        entry.data = s_send_staging;
 
-        /* Send SPS/PPS before keyframe with the SAME timestamp as the keyframe */
-        if (frame->is_keyframe && g_rtsp_ctx.sps_pps_valid) {
-            client->waiting_for_keyframe = AICAM_FALSE;
-            rtsp_rtp_send_single_nal(client,
-                g_rtsp_ctx.sps_data, g_rtsp_ctx.sps_size,
-                rtp_ts, 0);
-            rtsp_rtp_send_single_nal(client,
-                g_rtsp_ctx.pps_data, g_rtsp_ctx.pps_size,
-                rtp_ts, 0);
+        osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
+
+        /* Frames were dropped (queue full / slow consumers): every playing
+         * client must resync at the next keyframe, or they decode a broken
+         * reference chain and show green/smeared video. */
+        if (s_send_q.dropped) {
+            s_send_q.dropped = 0;
+            for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+                if (g_rtsp_ctx.clients[i].playing) {
+                    g_rtsp_ctx.clients[i].waiting_for_keyframe = AICAM_TRUE;
+                }
+            }
+            LOG_SVC_WARN("RTSP: send queue overflow (total drops=%lu), clients resync at next IDR",
+                         (unsigned long)s_send_q.drop_count);
         }
 
-        rtsp_rtp_send_frame(client,
-            frame->data, frame->size,
-            frame->is_keyframe, rtp_ts);
-    }
+        for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+            rtsp_client_t *client = &g_rtsp_ctx.clients[i];
+            if (!client->playing || !client->in_use) {
+                continue;
+            }
+            if (client->waiting_for_keyframe && !entry.is_keyframe) {
+                continue;
+            }
 
-    osMutexRelease(g_rtsp_ctx.mutex);
-    return AICAM_OK;
+            /* Real-time 90 kHz RTP timestamp from encoder-time kernel ticks.
+             * Stays accurate across 1080p/720p/sub-stream FPS changes, dynamic
+             * exposure drops, and queue-overflow resyncs without wrap glitches. */
+            uint32_t tick_freq = osKernelGetTickFreq();
+            if (tick_freq == 0U) {
+                tick_freq = 1000U;
+            }
+            uint32_t rtp_ts;
+            if (!client->rtp_ts_started) {
+                client->rtp_ts_last_tick = entry.capture_tick;
+                client->rtp_ts_started = AICAM_TRUE;
+                rtp_ts = 0U;
+            } else {
+                uint32_t delta_ticks = entry.capture_tick - client->rtp_ts_last_tick;
+                client->rtp_ts_last_tick = entry.capture_tick;
+                uint32_t delta_ts = (uint32_t)(((uint64_t)delta_ticks * RTP_CLOCK_RATE) / tick_freq);
+                if (delta_ts == 0U) {
+                    delta_ts = 90U; /* +1 ms minimum advance */
+                }
+                rtp_ts = client->rtp_timestamp + delta_ts;
+            }
+            client->rtp_frame_index++;
+
+            aicam_result_t ret = AICAM_OK;
+            if (entry.is_keyframe) {
+                client->waiting_for_keyframe = AICAM_FALSE;
+                /* Prepend cached SPS/PPS only if the keyframe Annex-B payload
+                 * does not already start with an SPS NAL (avoids sending
+                 * duplicate SPS/PPS packets on every IDR). */
+                aicam_bool_t has_inline_sps = AICAM_FALSE;
+                if (entry.size >= 5 && entry.data[0] == 0 && entry.data[1] == 0) {
+                    if (entry.data[2] == 1 && (entry.data[3] & 0x1F) == 7) {
+                        has_inline_sps = AICAM_TRUE;
+                    } else if (entry.data[2] == 0 && entry.data[3] == 1 &&
+                               (entry.data[4] & 0x1F) == 7) {
+                        has_inline_sps = AICAM_TRUE;
+                    }
+                }
+                if (!has_inline_sps && g_rtsp_ctx.sps_pps_valid) {
+                    ret = rtsp_rtp_send_single_nal(client,
+                            g_rtsp_ctx.sps_data, g_rtsp_ctx.sps_size, rtp_ts, 0);
+                    if (ret == AICAM_OK) {
+                        ret = rtsp_rtp_send_single_nal(client,
+                                g_rtsp_ctx.pps_data, g_rtsp_ctx.pps_size, rtp_ts, 0);
+                    }
+                }
+            }
+            if (ret == AICAM_OK) {
+                ret = rtsp_rtp_send_frame(client, entry.data, entry.size,
+                                          entry.is_keyframe, rtp_ts);
+            }
+
+            if (ret != AICAM_OK) {
+                client->send_errors++;
+                client->waiting_for_keyframe = AICAM_TRUE;
+                if (client->send_errors >= RTSP_SEND_ERROR_LIMIT) {
+                    /* NEVER close the socket from here: the server task
+                     * still selects on it; a closed+reused fd makes it read
+                     * foreign connections (mongoose HTTP responses showed
+                     * up as "Unknown method" requests). Mark it and let the
+                     * server task - the socket owner - do the release. */
+                    LOG_SVC_WARN("RTSP: client %d stalled (%d send errors), deferred release",
+                                 i, client->send_errors);
+                    client->playing = AICAM_FALSE;
+                    client->stalled = AICAM_TRUE;
+                }
+            } else {
+                client->send_errors = 0;
+    client->stalled = AICAM_FALSE;
+            }
+        }
+
+        send_frame_count++;
+        if (send_frame_count <= 10 || (send_frame_count % 100) == 0) {
+            LOG_SVC_INFO("RTSP: send task #%lu (size=%lu key=%d drops=%lu)",
+                         (unsigned long)send_frame_count,
+                         (unsigned long)entry.size, entry.is_keyframe,
+                         (unsigned long)s_send_q.drop_count);
+        }
+
+        osMutexRelease(g_rtsp_ctx.mutex);
+    }
+    LOG_SVC_INFO("RTSP: send task exited");
 }
 
 /* ==================== Accept & Client I/O ==================== */
@@ -770,6 +1074,14 @@ static void rtsp_accept_client(void)
     }
 
     memset(client, 0, sizeof(rtsp_client_t));
+    /* Cap blocking TCP send() duration so a stalled peer can never wedge
+     * rtsp_send_task / rtsp_server_task across rtsp_service_stop().
+     * Note: LWIP_SO_SNDRCVTIMEO_NONSTANDARD == 1 expects an int in ms. */
+    {
+        int snd_timeout_ms = 2000;
+        (void)setsockopt(client_sock, SOL_SOCKET, SO_SNDTIMEO,
+                         &snd_timeout_ms, sizeof(snd_timeout_ms));
+    }
     client->tcp_socket = client_sock;
     client->client_addr = client_addr;
     client->in_use = AICAM_TRUE;
@@ -893,6 +1205,12 @@ static void rtsp_server_task(void *arg)
 
         osMutexAcquire(g_rtsp_ctx.mutex, osWaitForever);
         for (int i = 0; i < RTSP_MAX_CLIENTS; i++) {
+            /* The send task defers stalled clients here: this task owns the
+             * sockets, so it is the only context allowed to close them. */
+            if (g_rtsp_ctx.clients[i].in_use && g_rtsp_ctx.clients[i].stalled) {
+                LOG_SVC_WARN("RTSP: releasing stalled client %d (server task)", i);
+                rtsp_release_client(&g_rtsp_ctx.clients[i]);
+            }
             int fd = g_rtsp_ctx.clients[i].tcp_socket;
             if (g_rtsp_ctx.clients[i].in_use && fd >= 0) {
                 FD_SET(fd, &read_fds);

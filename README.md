@@ -3,10 +3,10 @@
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![Platform](https://img.shields.io/badge/platform-STM32N6570-blue)]()
 [![License](https://img.shields.io/badge/license-Proprietary-red)]()
-[![Version](https://img.shields.io/badge/version-4.3.1-blue)]()
-[![Changelog](https://img.shields.io/badge/changelog-v4.3.1-green)]()
+[![Version](https://img.shields.io/badge/version-4.3.2-blue)]()
+[![Changelog](https://img.shields.io/badge/changelog-v4.3.2-green)]()
 
-> 📋 **[Change Log](Docs/NE301_v4.3.1_ChangeLog.md)** — see what's new in v4.3.1
+> 📋 **[Change Log](documentation/release/v4.3.2/NE301_v4.3.2_ChangeLog.md)** · **[Release Note](documentation/release/v4.3.2/NE301_v4.3.2_ReleaseNote.md)** · **[USB Flash](documentation/release/v4.3.2/NE301_v4.3.2_USB_Flash_Guide.md)** · **[OTA](documentation/release/v4.3.2/NE301_v4.3.2_OTA_Update_Guide.md)** — v4.3.2-rc1
 
 > High-performance AI vision camera system based on STM32N6570 Discovery Kit, featuring real-time video processing, neural network acceleration, and modern web interface.
 
@@ -143,7 +143,7 @@ See [SETUP.md](SETUP.md) for detailed installation instructions.
 
 The mainboard contains two MCUs： **stm32n6** and **stm32u0**
 #### Ready for Flashing `apps`, `web`, or `models` to **stm32n6**
-1. Turn on the dip switch 2 on the board to enter the flash mode.***(After the flash is completed, please turn it off and power it back on or reset it to enter the running mode)*** 
+1. Turn on the BOOT0 switch on the board to enter the flash mode.***(After the flash is completed, please turn it off and power it back on or reset it to enter the running mode)*** 
 
 ![alt text](https://resources.camthink.ai/wiki/img/neoeyes-ne301-series/NE300-MB01-development-board/software-guide/system-flashing-and-initialization/flash-mode.png)
 
@@ -223,6 +223,19 @@ Script/maker.sh flash <bin-name> <flash-addr>
   # Connect ST Link to U0 first, then execute
   make flash-wakecore
 ```
+
+The commands above flash through ST-LINK. Every N6 firmware can also be downloaded
+**over USB in one run, without ST-LINK**:
+
+```bash
+  make usb-flash          # all N6 firmware in one STM32CubeProgrammer run
+```
+
+Start the board with **BOOT0 on**, run the command, then set the BOOT0 switch back and
+power the board off and on. The OpenBootloader images it needs are in
+`Script/usb_flash`: nothing else has to be built or installed. Details:
+[docs/design/USB_ONE_CLICK_DOWNLOAD.md](docs/design/USB_ONE_CLICK_DOWNLOAD.md).
+The NVS partition (serial number, MAC address) is not touched.
 
 ## 📄 License
 

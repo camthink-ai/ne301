@@ -26,10 +26,8 @@
 #include "isp_param_conf.h"
 #include "isp_services.h"
 
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
 static int isp_is_initialized = 0;
 extern const ISP_IQParamTypeDef *user_isp_init_param;
-#endif
 
 static int CMW_OS04C10_GetResType(uint32_t width, uint32_t height, uint32_t*res)
 {
@@ -90,7 +88,6 @@ static int32_t CMW_OS04C10_DeInit(void *io_ctx)
     return CMW_ERROR_COMPONENT_FAILURE;
   }
   
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
   // int ret;
 
   ret = ISP_DeInit(&((CMW_OS04C10_t *)io_ctx)->hIsp);
@@ -99,7 +96,6 @@ static int32_t CMW_OS04C10_DeInit(void *io_ctx)
       return CMW_ERROR_PERIPH_FAILURE;
   }
   isp_is_initialized = 0;
-#endif
   return ret;
 }
 
@@ -134,6 +130,22 @@ static int32_t CMW_OS04C10_SetMirrorFlip(void *io_ctx, uint32_t config)
   return OS04C10_MirrorFlipConfig(&((CMW_OS04C10_t *)io_ctx)->ctx_driver, mirrorFlip);
 }
 
+/* Runtime exposure-cap override (motion-blur test feature): 0 = driver
+ * default. Applied at GetSensorInfo time so camera re-init keeps it, and
+ * the app layer also mirrors it into the live ISP handle for instant
+ * effect (the AE dereferences hIsp->sensorInfo.exposure_max each pass). */
+static uint32_t s_os04c10_exp_cap_override = 0U;
+
+void CMW_OS04C10_SetExposureCapOverride(uint32_t cap_us)
+{
+  s_os04c10_exp_cap_override = cap_us;
+}
+
+uint32_t CMW_OS04C10_GetExposureCapOverride(void)
+{
+  return s_os04c10_exp_cap_override;
+}
+
 static int32_t CMW_OS04C10_GetSensorInfo(void *io_ctx, ISP_SensorInfoTypeDef *info)
 {
   if ((io_ctx ==  NULL) || (info == NULL))
@@ -157,7 +169,10 @@ static int32_t CMW_OS04C10_GetSensorInfo(void *io_ctx, ISP_SensorInfoTypeDef *in
   info->gain_min = OS04C10_GAIN_MIN;
   info->gain_max = OS04C10_GAIN_MAX;
   info->exposure_min = OS04C10_EXPOSURE_MIN;
-  info->exposure_max = OS04C10_EXPOSURE_MAX;
+  info->exposure_max =
+      (s_os04c10_exp_cap_override != 0U && s_os04c10_exp_cap_override < OS04C10_EXPOSURE_MAX)
+          ? s_os04c10_exp_cap_override
+          : OS04C10_EXPOSURE_MAX;
 
   return CMW_ERROR_NONE;
 }
@@ -170,15 +185,12 @@ static int32_t CMW_OS04C10_SetTestPattern(void *io_ctx, int32_t mode)
 /* 
 static int32_t CMW_OS04C10_SetAEC(void *io_ctx, uint32_t enable)
 {
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
   ISP_SetAECState(&((CMW_OS04C10_t *)io_ctx)->hIsp, enable);
-#endif
   return CMW_ERROR_NONE;
 }
 
 static int32_t CMW_OS04C10_SetContrast(void *io_ctx, int32_t Saturation)
 {
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
   ISP_IQParamTypeDef *IQParamConfig;
   ISP_ContrastTypeDef contrast;
   int ret;
@@ -204,7 +216,6 @@ static int32_t CMW_OS04C10_SetContrast(void *io_ctx, int32_t Saturation)
   {
     return CMW_ERROR_COMPONENT_FAILURE;
   }
-#endif
   return CMW_ERROR_NONE;
 }
 */
@@ -249,7 +260,6 @@ void CMW_OS04C10_SetDefaultSensorValues(CMW_OS04C10_config_t *os04c10_config)
 
 static int32_t CMW_OS04C10_Start(void *io_ctx)
 {
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
   int ret;
   /* Statistic area is provided with null value so that it force the ISP Library to get the statistic
     * area information from the tuning file.
@@ -258,7 +268,7 @@ static int32_t CMW_OS04C10_Start(void *io_ctx)
   (void) ISP_IQParamCacheInit; /* unused */
   if (isp_is_initialized == 0) {
     // Use user-provided ISP init param if available, otherwise use default
-    const ISP_IQParamTypeDef *init_param = (user_isp_init_param != NULL) ? user_isp_init_param : &ISP_IQParamCacheInit_OS04C10;
+    const ISP_IQParamTypeDef *init_param = (user_isp_init_param != NULL) ? user_isp_init_param : &ISP_IQProfile_OS04C10_STD_OUTDOOR;
     ret = ISP_Init(&((CMW_OS04C10_t *)io_ctx)->hIsp, ((CMW_OS04C10_t *)io_ctx)->hdcmipp, 0, &((CMW_OS04C10_t *)io_ctx)->appliHelpers,/* &isp_stat_area,*/ init_param);
     if (ret != ISP_OK)
     {
@@ -272,7 +282,6 @@ static int32_t CMW_OS04C10_Start(void *io_ctx)
     }
     isp_is_initialized = 1;
   }
-#endif
   return OS04C10_Start(&((CMW_OS04C10_t *)io_ctx)->ctx_driver);
   // return CMW_ERROR_NONE;
 }
@@ -285,14 +294,12 @@ static int32_t CMW_OS04C10_Stop(void *io_ctx)
 
 static int32_t CMW_OS04C10_Run(void *io_ctx)
 {
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
   int ret;
   ret = ISP_BackgroundProcess(&((CMW_OS04C10_t *)io_ctx)->hIsp);
   if (ret != ISP_OK)
   {
       return CMW_ERROR_PERIPH_FAILURE;
   }
-#endif
   return CMW_ERROR_NONE;
 }
 
@@ -307,7 +314,6 @@ static void CMW_OS04C10_PowerOn(CMW_OS04C10_t *io_ctx)
 
 static void CMW_OS04C10_VsyncEventCallback(void *io_ctx, uint32_t pipe)
 {
-#ifndef ISP_MW_TUNING_TOOL_SUPPORT
   /* Update the ISP frame counter and call its statistics handler */
   switch (pipe)
   {
@@ -322,7 +328,6 @@ static void CMW_OS04C10_VsyncEventCallback(void *io_ctx, uint32_t pipe)
       ISP_IncAncillaryFrameId(&((CMW_OS04C10_t *)io_ctx)->hIsp);
       break;
   }
-#endif
 
 }
 

@@ -25,13 +25,14 @@ static void pir_delay_ms(uint32_t ms)
     HAL_Delay(ms);
 }
 
+/* Awake: always weak pull-down. Sleep EXTI pull is set separately in pwr_manager. */
 static void pir_trigger_in(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
 
     GPIO_InitStruct.Pin = PIR_TRIGGER_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Pull = GPIO_PULLDOWN;
     HAL_GPIO_Init(PIR_TRIGGER_GPIO_Port, &GPIO_InitStruct);
 }
 

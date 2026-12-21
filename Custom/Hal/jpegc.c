@@ -21,6 +21,7 @@ static jpegc_t g_jpegc = {0};
 #define JPEGC_EVT_ENC_DONE        (1u << 3)
 #define JPEGC_EVT_DEC_DONE        (1u << 4)
 #define JPEGC_EVT_ERROR           (1u << 5)
+#define JPEGC_EVT_DEC_OUT_FULL    (1u << 6)
 
 static uint8_t jpegc_tread_stack[1024 * 4] ALIGN_32 IN_PSRAM;
 const osThreadAttr_t jpegcTask_attributes = {
@@ -74,15 +75,17 @@ uint32_t RGB_InputImageAddress;
 
 //decode
 JPEG_YCbCrToRGB_Convert_Function pYCbCrToRGB_pConvert_Function;
-#define DEC_CHUNK_SIZE_IN  ((uint32_t)(4096)) 
-#define DEC_CHUNK_SIZE_OUT ((uint32_t)(768))
+/* Decode uses Hybrid DMA (IT input FIFO for compressed JPEG ~10% traffic +
+ * HPDMA1 Ch13 output FIFO for uncompressed YCbCr ~90% traffic).
+ * Output reuses MCU_Data_InBuffer0 (86,016 B in AXI_SRAM_UNCACHED) as a 48 KB
+ * bounce buffer (zero PSRAM DMA writes, zero extra RAM). */
+#define DEC_CHUNK_SIZE_OUT     ((uint32_t)(49152))
+_Static_assert(DEC_CHUNK_SIZE_OUT <= ENC_CHUNK_SIZE_IN_MAX,
+               "Decode output bounce buffer exceeds MCU_Data_InBuffer0");
 
-#if JPEG_USE_SOFT_CONV
-uint8_t decode_InputBuffer0[DEC_CHUNK_SIZE_IN] ALIGN_32 UNCACHED;
-uint8_t decode_OutBuffer0[DEC_CHUNK_SIZE_OUT] ALIGN_32 UNCACHED;
-JPEG_Data_BufferTypeDef DE_OUT_BufferTab = {JPEG_BUFFER_EMPTY , decode_OutBuffer0 , 0};
-JPEG_Data_BufferTypeDef DE_IN_BufferTab = {JPEG_BUFFER_EMPTY , decode_InputBuffer0, 0};
-#endif
+static JPEG_Data_BufferTypeDef DE_OUT_BufferTab = {JPEG_BUFFER_EMPTY, MCU_Data_InBuffer0, 0};
+static uint32_t s_dec_output_cap = 0;
+static volatile uint32_t s_dec_out_resumes = 0;
 
 __IO uint32_t Jpeg_HWDecodingEnd;
 uint32_t FrameBufferAddress;
@@ -90,6 +93,34 @@ uint32_t JPEGSourceAddress;
 uint32_t Input_frameSize;
 __IO uint32_t Input_frameIndex;
 static JPEG_ConfTypeDef       JPEG_Info;
+
+static void jpegc_dcache_clean(const void *addr, uint32_t size)
+{
+    if (!addr || size == 0) return;
+    uint32_t start = (uint32_t)addr & ~31u;
+    uint32_t end = ((uint32_t)addr + size + 31u) & ~31u;
+    SCB_CleanDCache_by_Addr((uint32_t *)start, (int32_t)(end - start));
+}
+
+/* Recover the STM32 JPEG peripheral and its HPDMA channels.
+ * Note: ST HAL_JPEG_Abort() leaves hjpeg->State = HAL_JPEG_STATE_ERROR
+ * whenever hjpeg->ErrorCode != HAL_JPEG_ERROR_NONE, permanently locking out
+ * subsequent encodes/decodes unless ErrorCode is cleared and/or the
+ * peripheral is reinitialized. */
+static void jpegc_hw_recover(JPEG_HandleTypeDef *hjpeg, bool force_reinit)
+{
+    uint32_t prev_err = hjpeg->ErrorCode;
+    hjpeg->ErrorCode = HAL_JPEG_ERROR_NONE;
+    HAL_StatusTypeDef st = HAL_JPEG_Abort(hjpeg);
+
+    if (force_reinit || prev_err != HAL_JPEG_ERROR_NONE ||
+        st != HAL_OK || hjpeg->State != HAL_JPEG_STATE_READY) {
+        LOG_DRV_WARN("jpegc: resetting JPEG HW (prev_err=0x%lx st=%d state=%d)",
+                     (unsigned long)prev_err, (int)st, (int)hjpeg->State);
+        (void)HAL_JPEG_DeInit(hjpeg);
+        MX_JPEG_Init();
+    }
+}
 
 /**
  * @brief Get the maximum input lines based on chroma subsampling
@@ -307,10 +338,19 @@ static int JPEG_Encode_DMA(JPEG_HandleTypeDef *hjpeg, jpegc_t *jpegc)
     }
 
     /* Fill Encoding Params */
-    HAL_JPEG_ConfigEncoding(hjpeg, &Conf);
+    if (HAL_JPEG_ConfigEncoding(hjpeg, &Conf) != HAL_OK) {
+        LOG_DRV_ERROR("jpegc: HAL_JPEG_ConfigEncoding failed (state=%d err=0x%lx)",
+                      (int)hjpeg->State, (unsigned long)hjpeg->ErrorCode);
+        return -1;
+    }
 
     /* Start JPEG encoding with DMA method */
-    HAL_JPEG_Encode_DMA(hjpeg ,Jpeg_IN_BufferTab.DataBuffer ,Jpeg_IN_BufferTab.DataBufferSize ,Jpeg_OUT_BufferTab.DataBuffer ,ENC_CHUNK_SIZE_OUT);
+    if (HAL_JPEG_Encode_DMA(hjpeg, Jpeg_IN_BufferTab.DataBuffer, Jpeg_IN_BufferTab.DataBufferSize,
+                            Jpeg_OUT_BufferTab.DataBuffer, ENC_CHUNK_SIZE_OUT) != HAL_OK) {
+        LOG_DRV_ERROR("jpegc: HAL_JPEG_Encode_DMA failed (state=%d err=0x%lx)",
+                      (int)hjpeg->State, (unsigned long)hjpeg->ErrorCode);
+        return -1;
+    }
 
     return 0;
 }
@@ -418,111 +458,82 @@ static void JPEG_EncodeInputHandler(JPEG_HandleTypeDef *hjpeg)
   * @param  DestAddress : YCbCr destination Frame Buffer Address.
   * @retval None
   */
-static uint32_t JPEG_Decode_DMA(JPEG_HandleTypeDef *hjpeg, jpegc_t *jpegc)
+static int JPEG_Decode_DMA(JPEG_HandleTypeDef *hjpeg, jpegc_t *jpegc)
 {
-    JPEGSourceAddress =  (uint32_t)jpegc->dec_input_buffer ;
+    if (jpegc->dec_input_buffer_size == 0) {
+        return -1;
+    }
+    JPEGSourceAddress  = (uint32_t)jpegc->dec_input_buffer;
     FrameBufferAddress = (uint32_t)jpegc->dec_output_buffer;
-    Input_frameIndex = 0;
-    Input_frameSize = jpegc->dec_input_buffer_size;
+    Input_frameIndex   = 0;
+    Input_frameSize    = jpegc->dec_input_buffer_size;
     Jpeg_HWDecodingEnd = 0;
-    decode_size = 0;
+    decode_size        = 0;
+    Output_Is_Paused   = 0;
+    Input_Is_Paused    = 0;
+    MCU_TotalNb        = 0;
+    MCU_BlockIndex     = 0;
+    s_dec_out_resumes  = 0;
+    s_dec_output_cap   = (uint32_t)jpegc->dec_params.ImageWidth *
+                         jpegc->dec_params.ImageHeight *
+                         JPEG_BYTES_PER_PIXEL(jpegc->dec_params.ChromaSubsampling);
 
-    LOG_DRV_DEBUG("HAL_JPEG_Decode_DMA inAddr 0x%x, outAddr 0x%x, Input_frameSize:%d\r\n", JPEGSourceAddress, FrameBufferAddress, Input_frameSize);
-#if JPEG_USE_SOFT_CONV
-    Output_Is_Paused           = 0;
-    Input_Is_Paused            = 0;
-    MCU_TotalNb                = 0;
-    MCU_BlockIndex             = 0;
-    // memcpy((uint8_t *)decode_InputBuffer0, (uint8_t *)JPEGSourceAddress, DEC_CHUNK_SIZE_IN);
-    // // /* Start JPEG decoding with DMA method */
-    // HAL_JPEG_Decode_DMA(hjpeg ,(uint8_t *)decode_InputBuffer0, DEC_CHUNK_SIZE_IN, (uint8_t *)decode_OutBuffer0 , DEC_CHUNK_SIZE_OUT);
+    DE_OUT_BufferTab.DataBufferSize = 0;
+    DE_OUT_BufferTab.State          = JPEG_BUFFER_EMPTY;
 
-    memcpy((uint8_t *)DE_IN_BufferTab.DataBuffer, (uint8_t *)JPEGSourceAddress, DEC_CHUNK_SIZE_IN);
-    DE_IN_BufferTab.State = JPEG_BUFFER_FULL;
-    DE_IN_BufferTab.DataBufferSize = DEC_CHUNK_SIZE_IN;
-    HAL_JPEG_Decode_DMA(hjpeg ,DE_IN_BufferTab.DataBuffer ,DE_IN_BufferTab.DataBufferSize ,DE_OUT_BufferTab.DataBuffer ,DEC_CHUNK_SIZE_OUT);
-#else
-    HAL_JPEG_Decode_DMA(hjpeg ,(uint8_t *)JPEGSourceAddress, DEC_CHUNK_SIZE_IN, (uint8_t *)FrameBufferAddress , DEC_CHUNK_SIZE_OUT);
-#endif
+    LOG_DRV_DEBUG("HAL_JPEG_Decode_HybridDMA inAddr 0x%x, outAddr 0x%x, Input_frameSize:%d\r\n",
+                  JPEGSourceAddress, FrameBufferAddress, Input_frameSize);
+
+    if (HAL_JPEG_Decode_HybridDMA(hjpeg,
+                                  jpegc->dec_input_buffer,
+                                  Input_frameSize,
+                                  DE_OUT_BufferTab.DataBuffer,
+                                  DEC_CHUNK_SIZE_OUT) != HAL_OK) {
+        LOG_DRV_ERROR("jpegc: HAL_JPEG_Decode_HybridDMA failed (state=%d err=0x%lx len=%lu)",
+                      (int)hjpeg->State, (unsigned long)hjpeg->ErrorCode,
+                      (unsigned long)Input_frameSize);
+        return -1;
+    }
     return 0;
 }
 
-#if JPEG_USE_SOFT_CONV
-/**
-  * @brief JPEG Output Data BackGround processing .
-  * @param hjpeg: JPEG handle pointer
-  * @retval 1 : if JPEG processing has finiched, 0 : if JPEG processing still ongoing
-  */
 static uint32_t JPEG_DecodeOutputHandler(JPEG_HandleTypeDef *hjpeg)
 {
-   
-    if(DE_OUT_BufferTab.State == JPEG_BUFFER_FULL)
-    {  
-        // MCU_BlockIndex += pYCbCrToRGB_pConvert_Function(DE_OUT_BufferTab.DataBuffer, (uint8_t *)FrameBufferAddress, MCU_BlockIndex, DE_OUT_BufferTab.DataBufferSize, &ConvertedDataCount); 
-        memcpy((uint8_t *)FrameBufferAddress + decode_size, DE_OUT_BufferTab.DataBuffer, DE_OUT_BufferTab.DataBufferSize);  
-        decode_size += DE_OUT_BufferTab.DataBufferSize;
+    while (DE_OUT_BufferTab.State == JPEG_BUFFER_FULL) {
+        uint32_t copy_size = DE_OUT_BufferTab.DataBufferSize;
+        if (decode_size < s_dec_output_cap) {
+            uint32_t rem = s_dec_output_cap - decode_size;
+            if (copy_size > rem) {
+                copy_size = rem;
+            }
+            if (copy_size > 0) {
+                memcpy((uint8_t *)(FrameBufferAddress + decode_size),
+                       DE_OUT_BufferTab.DataBuffer,
+                       copy_size);
+                decode_size += copy_size;
+            }
+        }
         DE_OUT_BufferTab.State = JPEG_BUFFER_EMPTY;
         DE_OUT_BufferTab.DataBufferSize = 0;
-    }
-    else if((Output_Is_Paused == 1) && \
-            (DE_OUT_BufferTab.State == JPEG_BUFFER_EMPTY))
-    {
-        Output_Is_Paused = 0;
-        HAL_JPEG_Resume(hjpeg, JPEG_PAUSE_RESUME_OUTPUT);            
+
+        if (Jpeg_HWDecodingEnd != 0) {
+            return 1;
+        }
+        if (Output_Is_Paused == 1) {
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            Output_Is_Paused = 0;
+            s_dec_out_resumes++;
+            HAL_JPEG_Resume(hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
+            __set_PRIMASK(primask);
+        }
     }
 
-    if(Jpeg_HWDecodingEnd != 0)
-    {
+    if (Jpeg_HWDecodingEnd != 0) {
         return 1;
     }
-    return 0;  
+    return 0;
 }
-
-
-
-/**
-  * @brief JPEG Input Data BackGround Preprocessing .
-  * @param hjpeg: JPEG handle pointer   
-  * @retval None
-  */
-static void JPEG_DecodeInputHandler(JPEG_HandleTypeDef *hjpeg)
-{
-
-    if(DE_IN_BufferTab.State == JPEG_BUFFER_EMPTY)
-    {
-        uint32_t inDataLength;
-        Input_frameIndex += DEC_CHUNK_SIZE_IN;
-        if( Input_frameIndex < Input_frameSize){
-            JPEGSourceAddress = JPEGSourceAddress + DEC_CHUNK_SIZE_IN;
-
-            if((Input_frameSize - Input_frameIndex) >= DEC_CHUNK_SIZE_IN){
-                inDataLength = DEC_CHUNK_SIZE_IN;
-            }else{
-                inDataLength = Input_frameSize - Input_frameIndex;
-            }
-
-            if(inDataLength < DEC_CHUNK_SIZE_IN && inDataLength % 4 != 0){
-                inDataLength += 4 - (inDataLength % 4);
-            }
-            memcpy((uint8_t *)DE_IN_BufferTab.DataBuffer, (uint8_t *)JPEGSourceAddress, inDataLength);
-            DE_IN_BufferTab.State = JPEG_BUFFER_FULL;
-            DE_IN_BufferTab.DataBufferSize = inDataLength;
-        }else{
-            inDataLength = 0;
-        }
-        
-        if((Input_Is_Paused == 1) && DE_IN_BufferTab.State == JPEG_BUFFER_FULL)
-        {
-            Input_Is_Paused = 0;
-            HAL_JPEG_ConfigInputBuffer(hjpeg,DE_IN_BufferTab.DataBuffer, DE_IN_BufferTab.DataBufferSize);    
-        
-            HAL_JPEG_Resume(hjpeg, JPEG_PAUSE_RESUME_INPUT); 
-        }
-                
-    }
-}
-
-#endif
 /**
   * @brief JPEG Get Data callback
   * @param hjpeg: JPEG handle pointer
@@ -545,39 +556,9 @@ void HAL_JPEG_GetDataCallback(JPEG_HandleTypeDef *hjpeg, uint32_t NbData)
             HAL_JPEG_ConfigInputBuffer(hjpeg,Jpeg_IN_BufferTab.DataBuffer + NbData, Jpeg_IN_BufferTab.DataBufferSize - NbData);
         }
     }else if(g_jpegc.mode == JPEG_MODE_DEC){
-#if JPEG_USE_SOFT_CONV
-        if(NbData == DE_IN_BufferTab.DataBufferSize)
-        {  
-            DE_IN_BufferTab.State = JPEG_BUFFER_EMPTY;
-            DE_IN_BufferTab.DataBufferSize = 0;
-        
-            if(DE_IN_BufferTab.State == JPEG_BUFFER_EMPTY)
-            {
-                HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_INPUT);
-                Input_Is_Paused = 1;
-            }
-        }else{
-            HAL_JPEG_ConfigInputBuffer(hjpeg,DE_IN_BufferTab.DataBuffer + NbData, DE_IN_BufferTab.DataBufferSize - NbData);      
-        }
-#else
-        uint32_t inDataLength;
+        /* Hybrid DMA: entire input buffer was passed upfront to HAL_JPEG_Decode_HybridDMA */
         Input_frameIndex += NbData;
-        if( Input_frameIndex < Input_frameSize){
-            JPEGSourceAddress = JPEGSourceAddress + NbData;
-
-            if((Input_frameSize - Input_frameIndex) >= DEC_CHUNK_SIZE_IN){
-                inDataLength = DEC_CHUNK_SIZE_IN;
-            }else{
-                inDataLength = Input_frameSize - Input_frameIndex;
-            }
-        }else{
-            inDataLength = 0;
-        }
-        // printf("Address: %p, NbData: %d,  inDataLength: %d\r\n", JPEGSourceAddress, NbData, inDataLength);
-        if(inDataLength > 0){
-            HAL_JPEG_ConfigInputBuffer(hjpeg,(uint8_t *)JPEGSourceAddress, inDataLength);
-        }
-#endif
+        HAL_JPEG_ConfigInputBuffer(hjpeg, NULL, 0);
     }
 }
 
@@ -602,23 +583,15 @@ void HAL_JPEG_DataReadyCallback (JPEG_HandleTypeDef *hjpeg, uint8_t *pDataOut, u
             osEventFlagsSet(g_jpegc.evt_id, JPEGC_EVT_ENC_OUT_FULL);
         }
     }else if(g_jpegc.mode == JPEG_MODE_DEC){
-#if JPEG_USE_SOFT_CONV
         DE_OUT_BufferTab.State = JPEG_BUFFER_FULL;
         DE_OUT_BufferTab.DataBufferSize = OutDataLength;
 
-        if(DE_OUT_BufferTab.State != JPEG_BUFFER_EMPTY)
-        {
-            HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
-            Output_Is_Paused = 1;
-        }
+        HAL_JPEG_ConfigOutputBuffer(hjpeg, DE_OUT_BufferTab.DataBuffer, DEC_CHUNK_SIZE_OUT);
+        HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
+        Output_Is_Paused = 1;
         if (g_jpegc.evt_id) {
-            osEventFlagsSet(g_jpegc.evt_id, JPEGC_EVT_KICK);
+            osEventFlagsSet(g_jpegc.evt_id, JPEGC_EVT_DEC_OUT_FULL);
         }
-#else
-        FrameBufferAddress += OutDataLength;
-        decode_size+= OutDataLength;
-        HAL_JPEG_ConfigOutputBuffer(hjpeg, (uint8_t *)FrameBufferAddress, DEC_CHUNK_SIZE_OUT);
-#endif
     }
 
 }
@@ -683,8 +656,10 @@ void HAL_JPEG_DecodeCpltCallback(JPEG_HandleTypeDef *hjpeg)
   */
 void HAL_JPEG_ErrorCallback(JPEG_HandleTypeDef *hjpeg)
 {
-    printf("JPEG ErrorCallback\r\n");
-    // Error_Handler();
+    printf("JPEG ErrorCallback err=0x%lx state=%d mode=%d\r\n",
+           hjpeg ? (unsigned long)hjpeg->ErrorCode : 0UL,
+           hjpeg ? (int)hjpeg->State : -1,
+           (int)g_jpegc.mode);
     if (g_jpegc.evt_id) {
         osEventFlagsSet(g_jpegc.evt_id, JPEGC_EVT_ERROR);
     }
@@ -700,14 +675,26 @@ void jpegc_unlock(void)
     osMutexRelease(g_jpegc.mtx_id);
 }
 
+void jpegc_session_lock(void)
+{
+    if (g_jpegc.op_mtx_id != NULL) {
+        osMutexAcquire(g_jpegc.op_mtx_id, osWaitForever);
+    }
+}
+
+void jpegc_session_unlock(void)
+{
+    if (g_jpegc.op_mtx_id != NULL) {
+        osMutexRelease(g_jpegc.op_mtx_id);
+    }
+}
+
 static void jpegcProcess(void *argument)
 {
     jpegc_t *jpegc = (jpegc_t *)argument;
     LOG_DRV_INFO("jpegcProcess start \r\n");
     uint32_t encode_processing_end = 0;
-#if JPEG_USE_SOFT_CONV
     uint32_t decode_processing_end = 0;
-#endif
     jpegc->mode = JPEG_MODE_IDLE;
     jpegc->is_init = true;
     while (jpegc->is_init) {
@@ -729,18 +716,29 @@ static void jpegcProcess(void *argument)
         if (mode_snapshot == JPEG_MODE_ENC) {
             wait_mask = JPEGC_EVT_KICK | JPEGC_EVT_ENC_IN_EMPTY | JPEGC_EVT_ENC_OUT_FULL | JPEGC_EVT_ENC_DONE | JPEGC_EVT_ERROR;
         } else if (mode_snapshot == JPEG_MODE_DEC) {
-            wait_mask = JPEGC_EVT_KICK | JPEGC_EVT_DEC_DONE | JPEGC_EVT_ERROR;
-#if JPEG_USE_SOFT_CONV
-            wait_mask |= JPEGC_EVT_KICK;
-#endif
+            wait_mask = JPEGC_EVT_KICK | JPEGC_EVT_DEC_OUT_FULL | JPEGC_EVT_DEC_DONE | JPEGC_EVT_ERROR;
         } else {
             wait_mask = JPEGC_EVT_KICK | JPEGC_EVT_ERROR;
         }
 
-        (void)osEventFlagsWait(jpegc->evt_id, wait_mask, osFlagsWaitAny, 200);
+        uint32_t evt = osEventFlagsWait(jpegc->evt_id, wait_mask, osFlagsWaitAny, 200);
 
         osMutexAcquire(jpegc->mtx_id, osWaitForever);
-        if(jpegc->mode == JPEG_MODE_ENC){
+        if (!(evt & osFlagsError) && (evt & JPEGC_EVT_ERROR)) {
+            jpegc_mode_e failed_mode = jpegc->mode;
+            LOG_DRV_ERROR("jpegc: HW error in mode=%d (err=0x%lx state=%d), recovering",
+                          (int)failed_mode, (unsigned long)hjpeg.ErrorCode, (int)hjpeg.State);
+            jpegc_hw_recover(&hjpeg, true);
+            if (jpegc->evt_id) {
+                (void)osEventFlagsClear(jpegc->evt_id, JPEGC_EVT_ERROR);
+            }
+            jpegc->mode = JPEG_MODE_ERROR;
+            if (failed_mode == JPEG_MODE_ENC) {
+                osSemaphoreRelease(jpegc->sem_enc);
+            } else if (failed_mode == JPEG_MODE_DEC) {
+                osSemaphoreRelease(jpegc->sem_dec);
+            }
+        } else if(jpegc->mode == JPEG_MODE_ENC){
             /* Service pending input/output once we're woken up */
             JPEG_EncodeInputHandler(&hjpeg);
             encode_processing_end = JPEG_EncodeOutputHandler(&hjpeg);
@@ -749,13 +747,8 @@ static void jpegcProcess(void *argument)
                 osSemaphoreRelease(jpegc->sem_enc);
             }
         }else if(jpegc->mode == JPEG_MODE_DEC){
-#if JPEG_USE_SOFT_CONV
-            JPEG_DecodeInputHandler(&hjpeg);
             decode_processing_end = JPEG_DecodeOutputHandler(&hjpeg);
             if(decode_processing_end == 1){
-#else
-            if(Jpeg_HWDecodingEnd == 1){
-#endif
                 jpegc->mode = JPEG_MODE_DEC_COMPLETE;
                 HAL_JPEG_GetInfo(&hjpeg, &JPEG_Info);
                 jpegc->dec_info.ColorSpace = JPEG_Info.ColorSpace;
@@ -914,13 +907,28 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
                 ret = AICAM_ERROR_INVALID_PARAM;
                 break;
             }
+            jpegc_hw_recover(&hjpeg, false);
+            (void)osSemaphoreAcquire(jpegc->sem_enc, 0);
+            if (jpegc->evt_id) {
+                (void)osEventFlagsClear(jpegc->evt_id,
+                    JPEGC_EVT_ENC_IN_EMPTY | JPEGC_EVT_ENC_OUT_FULL | JPEGC_EVT_ENC_DONE | JPEGC_EVT_ERROR);
+            }
             jpegc->enc_input_buffer = ubuf;
             jpegc->mode = JPEG_MODE_ENC;
-            HAL_JPEG_Abort(&hjpeg);
             if(JPEG_Encode_DMA(&hjpeg, jpegc) != 0){
                 jpegc->mode = JPEG_MODE_IDLE;
-                ret = AICAM_ERROR;
-                break;
+                jpegc_hw_recover(&hjpeg, true);
+                (void)osSemaphoreAcquire(jpegc->sem_enc, 0);
+                if (jpegc->evt_id) {
+                    (void)osEventFlagsClear(jpegc->evt_id,
+                        JPEGC_EVT_ENC_IN_EMPTY | JPEGC_EVT_ENC_OUT_FULL | JPEGC_EVT_ENC_DONE | JPEGC_EVT_ERROR);
+                }
+                jpegc->mode = JPEG_MODE_ENC;
+                if(JPEG_Encode_DMA(&hjpeg, jpegc) != 0){
+                    jpegc->mode = JPEG_MODE_IDLE;
+                    ret = AICAM_ERROR;
+                    break;
+                }
             }
             if (jpegc->evt_id) {
                 osEventFlagsSet(jpegc->evt_id, JPEGC_EVT_KICK);
@@ -930,6 +938,7 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
 
         case JPEGC_CMD_OUTPUT_ENC_BUFFER:
             if(jpegc->mode == JPEG_MODE_ENC_COMPLETE){
+                jpegc_ensure_eoi(jpegc);
                 *((unsigned char **)ubuf) = jpegc->enc_output_buffer;
                 jpegc->enc_output_buffer_handed_out = true;
                 ret = jpegc->enc_output_buffer_size;
@@ -938,6 +947,10 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
             }
 
             if(jpegc->mode != JPEG_MODE_ENC){
+                if (jpegc->mode == JPEG_MODE_ERROR) {
+                    jpegc_hw_recover(&hjpeg, true);
+                    jpegc->mode = JPEG_MODE_IDLE;
+                }
                 ret = AICAM_ERROR;
                 break;
             }
@@ -951,10 +964,19 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
                     jpegc->enc_output_buffer_handed_out = true;
                     ret = jpegc->enc_output_buffer_size;
                 }else{
+                    jpegc_hw_recover(&hjpeg, true);
                     ret = AICAM_ERROR_TIMEOUT;
                 }
             }else{
                 osMutexAcquire(jpegc->mtx_id, osWaitForever);
+                LOG_DRV_ERROR("jpegc: encode timeout (state=%d err=0x%lx sr=0x%lx mcu=%lu/%lu out=%lu in_p=%lu out_p=%lu end=%lu), resetting HW",
+                              (int)hjpeg.State, (unsigned long)hjpeg.ErrorCode,
+                              (unsigned long)hjpeg.Instance->SR,
+                              (unsigned long)MCU_BlockIndex, (unsigned long)MCU_TotalNb,
+                              (unsigned long)jpegc->enc_output_buffer_size,
+                              (unsigned long)Input_Is_Paused, (unsigned long)Output_Is_Paused,
+                              (unsigned long)Jpeg_HWEncodingEnd);
+                jpegc_hw_recover(&hjpeg, true);
                 ret = AICAM_ERROR_BUSY;
             }
             jpegc->mode = JPEG_MODE_IDLE;
@@ -965,14 +987,29 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
                 ret = AICAM_ERROR_INVALID_PARAM;
                 break;
             }
+            jpegc_hw_recover(&hjpeg, false);
+            (void)osSemaphoreAcquire(jpegc->sem_dec, 0);
+            if (jpegc->evt_id) {
+                (void)osEventFlagsClear(jpegc->evt_id,
+                    JPEGC_EVT_DEC_OUT_FULL | JPEGC_EVT_DEC_DONE | JPEGC_EVT_ERROR);
+            }
             jpegc->dec_input_buffer = ubuf;
-            jpegc->mode = JPEG_MODE_DEC;
             jpegc->dec_input_buffer_size = arg;
-            HAL_JPEG_Abort(&hjpeg);
+            jpegc->mode = JPEG_MODE_DEC;
             if(JPEG_Decode_DMA(&hjpeg, jpegc) != 0){
                 jpegc->mode = JPEG_MODE_IDLE;
-                ret = AICAM_ERROR;
-                break;
+                jpegc_hw_recover(&hjpeg, true);
+                (void)osSemaphoreAcquire(jpegc->sem_dec, 0);
+                if (jpegc->evt_id) {
+                    (void)osEventFlagsClear(jpegc->evt_id,
+                        JPEGC_EVT_DEC_OUT_FULL | JPEGC_EVT_DEC_DONE | JPEGC_EVT_ERROR);
+                }
+                jpegc->mode = JPEG_MODE_DEC;
+                if(JPEG_Decode_DMA(&hjpeg, jpegc) != 0){
+                    jpegc->mode = JPEG_MODE_IDLE;
+                    ret = AICAM_ERROR;
+                    break;
+                }
             }
             if (jpegc->evt_id) {
                 osEventFlagsSet(jpegc->evt_id, JPEGC_EVT_KICK);
@@ -982,26 +1019,56 @@ static int jpegc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsign
 
         case JPEGC_CMD_OUTPUT_DEC_BUFFER:
             if(jpegc->mode == JPEG_MODE_DEC_COMPLETE){
+                jpegc_dcache_clean(jpegc->dec_output_buffer, jpegc->dec_output_buffer_size);
                 *((unsigned char **)ubuf) = jpegc->dec_output_buffer;
                 ret = jpegc->dec_output_buffer_size;
                 jpegc->mode = JPEG_MODE_IDLE;
+                break;
+            }
+            if(jpegc->mode == JPEG_MODE_ERROR){
+                jpegc_hw_recover(&hjpeg, true);
+                jpegc->mode = JPEG_MODE_IDLE;
+                ret = AICAM_ERROR_INVALID_DATA;
                 break;
             }
             osMutexRelease(jpegc->mtx_id);
             if (osSemaphoreAcquire(jpegc->sem_dec, 15000) == osOK){
                 osMutexAcquire(jpegc->mtx_id, osWaitForever);
                 if(jpegc->mode == JPEG_MODE_DEC_COMPLETE){
+                    jpegc_dcache_clean(jpegc->dec_output_buffer, jpegc->dec_output_buffer_size);
                     *((unsigned char **)ubuf) = jpegc->dec_output_buffer;
                     ret = jpegc->dec_output_buffer_size;
                 }else if(jpegc->mode == JPEG_MODE_ERROR){
                     LOG_DRV_DEBUG("jpegc decode data error\r\n");
                     LOG_DRV_DEBUG("parse param width:%d, height:%d, Quality:%d, Subsampling:%d\r\n",jpegc->dec_info.ImageWidth, jpegc->dec_info.ImageHeight, jpegc->dec_info.ImageQuality, jpegc->dec_info.ChromaSubsampling);
+                    jpegc_hw_recover(&hjpeg, false);
                     ret = AICAM_ERROR_INVALID_DATA;
                 }else{
+                    jpegc_hw_recover(&hjpeg, true);
                     ret = AICAM_ERROR_TIMEOUT;
                 }
             }else{
                 osMutexAcquire(jpegc->mtx_id, osWaitForever);
+                uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+                if (jpegc->dec_input_buffer != NULL && Input_frameSize >= 4u) {
+                    const uint8_t *b = jpegc->dec_input_buffer + Input_frameSize - 4u;
+                    t0 = b[0]; t1 = b[1]; t2 = b[2]; t3 = b[3];
+                }
+                LOG_DRV_ERROR("jpegc: decode timeout (state=%d err=0x%lx cr=0x%lx sr=0x%lx ctx=0x%lx in=%lu/%lu out_res=%lu out_p=%lu dma_out=%lu(0x%lx) dec=%lu end=%lu %lux%lu tail=%02lx%02lx%02lx%02lx), resetting HW",
+                              (int)hjpeg.State, (unsigned long)hjpeg.ErrorCode,
+                              (unsigned long)hjpeg.Instance->CR,
+                              (unsigned long)hjpeg.Instance->SR,
+                              (unsigned long)hjpeg.Context,
+                              (unsigned long)hjpeg.JpegInCount, (unsigned long)Input_frameSize,
+                              (unsigned long)s_dec_out_resumes, (unsigned long)Output_Is_Paused,
+                              hjpeg.hdmaout ? (unsigned long)(hjpeg.hdmaout->Instance->CBR1 & DMA_CBR1_BNDT) : 0UL,
+                              hjpeg.hdmaout ? (unsigned long)hjpeg.hdmaout->Instance->CSR : 0UL,
+                              (unsigned long)decode_size, (unsigned long)Jpeg_HWDecodingEnd,
+                              (unsigned long)jpegc->dec_params.ImageWidth,
+                              (unsigned long)jpegc->dec_params.ImageHeight,
+                              (unsigned long)t0, (unsigned long)t1,
+                              (unsigned long)t2, (unsigned long)t3);
+                jpegc_hw_recover(&hjpeg, true);
                 ret = AICAM_ERROR_BUSY;
             }
             jpegc->mode = JPEG_MODE_IDLE;
@@ -1068,6 +1135,7 @@ static int jpegc_init(void *priv)
     LOG_DRV_DEBUG("jpegc_init \r\n");
     jpegc_t *jpegc = (jpegc_t *)priv;
     jpegc->mtx_id = osMutexNew(NULL);
+    jpegc->op_mtx_id = osMutexNew(NULL);
     jpegc->evt_id = osEventFlagsNew(NULL);
     jpegc->sem_id = osSemaphoreNew(1, 0, NULL);
     jpegc->sem_enc = osSemaphoreNew(1, 0, NULL);
@@ -1128,6 +1196,11 @@ static int jpegc_deinit(void *priv)
     if (jpegc->mtx_id != NULL) {
         osMutexDelete(jpegc->mtx_id);
         jpegc->mtx_id = NULL;
+    }
+
+    if (jpegc->op_mtx_id != NULL) {
+        osMutexDelete(jpegc->op_mtx_id);
+        jpegc->op_mtx_id = NULL;
     }
 
     /* Only free what jpegc still owns: a buffer handed out via

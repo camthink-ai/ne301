@@ -13,6 +13,16 @@ static const char* level_strings[] = {
     "DEBUG", "INFO", "WARNING", "ERROR", "FATAL"
 };
 
+/* Console/UART colors for [module] [level]; file path strips ANSI later. */
+static const char* level_colors[] = {
+    "\033[92m", /* DEBUG  bright green  */
+    "\033[96m", /* INFO   bright cyan   */
+    "\033[93m", /* WARNING bright yellow */
+    "\033[91m", /* ERROR  bright red    */
+    "\033[91m", /* FATAL  bright red    */
+};
+static const char level_color_reset[] = "\033[0m";
+
 // Strip ANSI escape sequences (e.g., color codes) from src into dst
 static int strip_ansi_sequences(const char *src, char *dst, size_t dst_size)
 {
@@ -298,6 +308,13 @@ void log_message(LogLevel level, const char *module_name, const char *format, ..
 
     LOCK(log_manager);
 
+    /* Static buffers are safe here: the whole format+emit path runs inside
+     * the log_manager lock, so concurrent callers serialize before touching
+     * them (worst case without the lock would be interleaved lines, never
+     * out-of-bounds - LOG_MAX_LINE caps every write). Kept static on
+     * purpose: 2x LOG_MAX_LINE on the stack bit into deep call chains on
+     * small stacks (4KB encoder/worker threads). The actual thread-safety
+     * fix for the observed hard fault is the localtime_r below. */
     static char log_buffer[LOG_MAX_LINE];
     static char msg_buffer[LOG_MAX_LINE];
     LogLevel module_level = LOG_INFO;
@@ -320,11 +337,18 @@ void log_message(LogLevel level, const char *module_name, const char *format, ..
         return;
     }
 
-    // Format timestamp
+    // Format timestamp. localtime_r (not localtime): log_message is entered
+    // concurrently by several threads (pipeline dumps, MQTT, web) and
+    // localtime()'s internal static tm/tz state is what hard-faulted under
+    // PIPE2 preview + dump load (PC garbage, BFAR 0x4e2cxxxx). The static
+    // format buffers above were NOT the culprit - they are lock-protected.
     if (log_manager->get_time_func != NULL) {
         time_t now = log_manager->get_time_func();
-        struct tm *tm_info = localtime(&now);
-        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+        struct tm tm_buf;
+        struct tm *tm_info = localtime_r(&now, &tm_buf);
+        if (tm_info) {
+            strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+        }
     }
 
     // Format message body
@@ -333,24 +357,24 @@ void log_message(LogLevel level, const char *module_name, const char *format, ..
     int msg_len = vsnprintf(msg_buffer, LOG_MAX_LINE, format, args);
     va_end(args);
     if (msg_len < 0) msg_len = 0;
-    // Reserve 3 bytes for the trailing "\r\n\0" so the writes below can never
-    // run past msg_buffer. With LOG_MAX_LINE-2 this wrote msg_buffer[256] (1 byte
-    // out of bounds) on long lines, corrupting the adjacent g_ops.flash_read
-    // pointer in fsbl_app_common.o and crashing the sys-clk config read.
+    /* Reserve room for "\r\n\0" (and ANSI reset when coloring). Cap the body
+     * early so the final snprintf cannot overflow log_buffer. */
     if (msg_len >= LOG_MAX_LINE - 3) msg_len = LOG_MAX_LINE - 3;
-    msg_buffer[msg_len] = '\r';
-    msg_buffer[msg_len + 1] = '\n';
-    msg_buffer[msg_len + 2] = '\0';
+    msg_buffer[msg_len] = '\0';
 
     // Format complete log line
     int log_line_len = 0;
     if (level == LOG_SIMPLE) {
         // Simple log uses message content directly
-        log_line_len = snprintf(log_buffer, LOG_MAX_LINE, "%s", msg_buffer);
+        log_line_len = snprintf(log_buffer, LOG_MAX_LINE, "%s\r\n", msg_buffer);
     } else {
+        /* Tint [module] [level] and the message body with the level color;
+         * reset after the text so the next line is not stained. */
+        const char *lc = (level < LOG_SIMPLE) ? level_colors[level] : "";
+        const char *lr = (level < LOG_SIMPLE) ? level_color_reset : "";
         log_line_len = snprintf(log_buffer, LOG_MAX_LINE,
-            "[%s] [%s] [%s] %s",
-            timestamp, module_name, level_strings[level], msg_buffer);
+            "[%s] %s[%s] [%s] %s%s\r\n",
+            timestamp, lc, module_name, level_strings[level], msg_buffer, lr);
     }
     if (log_line_len < 0) log_line_len = 0;
     if (log_line_len >= LOG_MAX_LINE) log_line_len = LOG_MAX_LINE - 1;

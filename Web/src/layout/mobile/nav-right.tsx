@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import systemSettings from '@/services/api/systemSettings'
+import deviceTool from '@/services/api/deviceTool'
 // import { useAuthStore } from '@/store/auth'
 
 type NavRightProps = {
@@ -24,6 +25,9 @@ export default function NavRight({ onClose, handleOpenLogs }: NavRightProps) {
     const [isAnimating, setIsAnimating] = useState(false)
     const [isRestartDialogOpen, setIsRestartDialogOpen] = useState(false)
     const [restartLoading, setRestartLoading] = useState(false)
+    const [isSleepDialogOpen, setIsSleepDialogOpen] = useState(false)
+    const [sleepLoading, setSleepLoading] = useState(false)
+    const [isLowPower, setIsLowPower] = useState(false)
     // const { isValidateToken } = useAuthStore()
 
     const handleRestartDevice = async () => {
@@ -40,6 +44,20 @@ export default function NavRight({ onClose, handleOpenLogs }: NavRightProps) {
         }
     }
 
+    const handleEnterSleep = async () => {
+        try {
+            setSleepLoading(true)
+            await systemSettings.enterSleep()
+            setIsSleepDialogOpen(false)
+            toast.success(i18n._('sys.header.enter_sleep_ok'))
+        } catch (error) {
+            // eslint-disable-next-line no-console
+            console.error(error)
+        } finally {
+            setSleepLoading(false)
+        }
+    }
+
     // Start animation when component mounts
     useEffect(() => {
         setIsVisible(true)
@@ -47,6 +65,10 @@ export default function NavRight({ onClose, handleOpenLogs }: NavRightProps) {
 
         // Prevent background scrolling
         document.body.style.overflow = 'hidden'
+
+        deviceTool.getPowerModeReq()
+            .then((res) => setIsLowPower(res?.data?.current_mode === 'low_power'))
+            .catch(() => setIsLowPower(false))
 
         return () => {
             document.body.style.overflow = 'unset'
@@ -99,6 +121,20 @@ export default function NavRight({ onClose, handleOpenLogs }: NavRightProps) {
                     </Button>
                     <ul className="space-y-4">
                         <Separator />
+                        {isLowPower && (
+                            <>
+                                {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions */}
+                                <li className="flex justify-between items-center px-4 cursor-pointer" onClick={() => setIsSleepDialogOpen(true)}>
+                                    <div className="flex items-center space-x-2">
+                                        <div className="w-6 h-6">
+                                            <SvgIcon className="w-6 h-6 text-text-secondary" icon="sleep" />
+                                        </div>
+                                        <span className="text-base text-text-primary">{i18n._('sys.header.enter_sleep')}</span>
+                                    </div>
+                                </li>
+                                <Separator />
+                            </>
+                        )}
                         {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions */}
                         <li className="flex justify-between items-center px-4 cursor-pointer" onClick={() => setIsRestartDialogOpen(true)}>
                             <div className="flex items-center space-x-2">
@@ -183,8 +219,8 @@ export default function NavRight({ onClose, handleOpenLogs }: NavRightProps) {
                 </div>
             </div>
 
-            {/* Restart confirmation — rendered inside this z-[1000] overlay (not
-             * the shared Dialog, whose z-50 portal would be covered by the drawer) */}
+            {/* Confirmations — rendered inside this z-[1000] overlay (not the
+             * shared Dialog, whose z-50 portal would be covered by the drawer) */}
             {isRestartDialogOpen && (
                 <div
                   className="absolute inset-0 z-10 flex items-center justify-center bg-black/40 p-4"
@@ -214,6 +250,42 @@ export default function NavRight({ onClose, handleOpenLogs }: NavRightProps) {
                               variant="primary"
                               disabled={restartLoading}
                               onClick={() => handleRestartDevice()}
+                            >
+                                {i18n._('common.confirm')}
+                            </Button>
+                        </div>
+                    </div>
+                </div>
+            )}
+            {isSleepDialogOpen && (
+                <div
+                  className="absolute inset-0 z-10 flex items-center justify-center bg-black/40 p-4"
+                  role="dialog"
+                  aria-modal="true"
+                  onClick={() => { if (!sleepLoading) setIsSleepDialogOpen(false); }}
+                >
+                    <div
+                      className="w-full max-w-sm bg-white rounded-lg shadow-2xl p-6"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                        <p className="text-base font-semibold text-text-primary">
+                            {i18n._('sys.header.enter_sleep_confirm_title')}
+                        </p>
+                        <p className="text-sm text-text-secondary mt-3">
+                            {i18n._('sys.header.enter_sleep_confirm')}
+                        </p>
+                        <div className="flex justify-end gap-3 mt-6">
+                            <Button
+                              variant="outline"
+                              disabled={sleepLoading}
+                              onClick={() => setIsSleepDialogOpen(false)}
+                            >
+                                {i18n._('common.cancel')}
+                            </Button>
+                            <Button
+                              variant="primary"
+                              disabled={sleepLoading}
+                              onClick={() => handleEnterSleep()}
                             >
                                 {i18n._('common.confirm')}
                             </Button>

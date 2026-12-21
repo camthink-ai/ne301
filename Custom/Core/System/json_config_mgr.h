@@ -59,17 +59,27 @@ typedef struct {
      aicam_trigger_type_t input_trigger_type;
      aicam_trigger_type_t output_trigger_type;
  } io_trigger_config_t;
- 
+
+/** What kind of device drives the PIR wake input. */
+typedef enum {
+    AICAM_PIR_DEVICE_PIR = 0,  /* Digital PIR conditioning IC: chip-level config
+                                  (sensitivity/anti-jamming) applies, any INT
+                                  pulse means motion */
+    AICAM_PIR_DEVICE_IO  = 1,  /* Plain IO signal: no chip config, the wake edge
+                                  comes from trigger_type only */
+} aicam_pir_device_type_t;
+
  typedef struct {
      aicam_bool_t enable;
      uint32_t pin_number;
      aicam_trigger_type_t trigger_type;
-     // PIR sensor configuration parameters
+     aicam_pir_device_type_t device_type;  // PIR chip vs plain IO signal on the wake input
+     // PIR sensor configuration parameters (device_type == PIR only)
      uint8_t sensitivity_level;  // Sensitivity level (recommended >30, smaller value means more sensitive)
      uint8_t ignore_time_s;      // Ignore time after interrupt (0-15, actual time = 0.5 + 0.5 * value seconds)
      uint8_t pulse_count;        // Pulse count (1-4, actual count = value + 1)
      uint8_t window_time_s;      // Window time (0-3, actual time = 2 + 2 * value seconds)
-     aicam_bool_t disable_in_preview;  // Disable PIR capture during preview (default: true)
+     aicam_bool_t disable_in_preview;  // Disable PIR capture during preview (default: false)
 } pir_trigger_config_t;
  
  typedef struct {
@@ -94,9 +104,10 @@ typedef struct {
                                                 // (anchor 11:00 with a 5h interval -> 11:00 16:00 21:00
                                                 // 02:00 07:00, all one window); a new window opens at
                                                 // the NEXT anchor instant, never at midnight. 0 = not
-                                                // yet stamped (apply stamps
-                                                // it with the current time-of-day). Identical math to
-                                                // scheduled mode with a full-day window.
+                                                // yet stamped (apply stamps it with the current
+                                                // time-of-day); midnight is stored as 86400 so it is
+                                                // not mistaken for unset. Identical math to scheduled
+                                                // mode with a full-day window.
  } timer_trigger_config_t;
 
  typedef struct {
@@ -233,6 +244,23 @@ typedef struct {
     char last_error_msg[64];                // Last error message
 } poe_config_persist_t;
 
+/* NTP server slot count (keep in sync with SNTP_MAX_SERVERS in lwipopts.h) */
+#define NTP_SERVER_MAX_COUNT        4
+/* Max NTP server name length incl. NUL (must also fit an IPv4/IPv6 literal) */
+#define NTP_SERVER_NAME_MAX_LEN     64
+
+/* Dotted-quad string + NUL for the web-configurable hotspot address */
+#define WIFI_AP_IP_STR_LEN  16
+
+/**
+ * @brief NTP (SNTP) time-sync configuration for persistent storage
+ */
+typedef struct {
+    aicam_bool_t enable;                    // NTP sync switch (AICAM_TRUE = sync enabled)
+    uint8_t server_count;                   // Valid server entries (1..NTP_SERVER_MAX_COUNT)
+    char servers[NTP_SERVER_MAX_COUNT][NTP_SERVER_NAME_MAX_LEN]; // Server names/IPs, empty slot = ""
+} ntp_config_persist_t;
+
 /**
  * @brief Network service configuration structure
  */
@@ -240,6 +268,12 @@ typedef struct {
     uint32_t ap_sleep_time;                 // AP sleep time in seconds
     char ssid[32];                          // AP SSID
     char password[64];                      // AP password
+    /* Hotspot (ap netif) static address, web-configurable. Empty string =
+     * the factory plan (NETIF_WIFI_AP_DEFAULT_IP/_MASK, 192.168.10.10/24);
+     * anything else must pass nm_wifi_ap_addr_valid(). Applied at AP start
+     * and mirrored by the USB "ud" follow-AP mode. */
+    char wifi_ap_ip[WIFI_AP_IP_STR_LEN];      // AP IP, e.g. "192.168.20.10"
+    char wifi_ap_netmask[WIFI_AP_IP_STR_LEN]; // AP netmask, e.g. "255.255.255.0"
     char wifi_country_code[NETIF_WIFI_COUNTRY_CODE_LEN]; // Legacy WiFi region (e.g. "us","cn"); applied at next boot
     network_scan_result_t known_networks[16]; // Known network configuration
     uint32_t known_network_count;           // Known network count
@@ -279,6 +313,9 @@ typedef struct {
     uint8_t halow_ps_mode;
     /** Auto-learned HaLow S1G join channel for selective scan (0: off). Not user-facing. */
     uint8_t halow_join_channel;
+
+    // NTP time-sync settings
+    ntp_config_persist_t ntp;               // NTP configuration
 } network_service_config_t;
  
  // Power mode configuration structure
@@ -429,14 +466,22 @@ typedef enum {
 #define MQTT_TELEMETRY_BATCH_BYTES_MAX       16384U
 #define MQTT_TELEMETRY_BATCH_BYTES_DEFAULT   5000U
 
-/** Stored in image_config_t.isp_mode — built-in profiles vs NVS-backed custom IQ. */
-#define IMAGE_ISP_MODE_OUTDOOR  0u   /* default */
-#define IMAGE_ISP_MODE_INDOOR   1u
-#define IMAGE_ISP_MODE_CUSTOM   255u   /* 0xFF: use isp_config_t from NVS when valid */
-
-/** Stored in image_config_t.grayscale — ISP luma matrix when enabled (PIPE1 stays RGB565). */
-#define IMAGE_GRAYSCALE_OFF     AICAM_FALSE
-#define IMAGE_GRAYSCALE_ON      AICAM_TRUE
+/**
+ * Stored in image_config_t.isp_mode. The value is the user-facing scene; the
+ * board variant decides which built-in IQ table it maps to (see
+ * camera_iq_profile_for_mode()):
+ *   standard board: OUTDOOR(0) / INDOOR(1) / CUSTOM(255, user-uploaded profile)
+ *   IR board:        OUTDOOR(0) = day outdoor / INDOOR(1) = day indoor /
+ *                    NIGHT(2) / AUTO(3, switched by the day/night source —
+ *                    daytime uses the scene in day_night_config_t.day_scene)
+ * Legal sets are validated per board variant (json_config_isp_mode_legal()).
+ */
+#define IMAGE_ISP_MODE_OUTDOOR  0u   /* default; on IR boards this is DAY (outdoor) */
+#define IMAGE_ISP_MODE_INDOOR   1u   /* standard board: indoor; IR board: DAY (indoor) */
+#define IMAGE_ISP_MODE_CUSTOM   255u   /* 0xFF: standard board only, use isp_config_t from NVS when valid */
+#define IMAGE_ISP_MODE_NIGHT    2u   /* IR board only: IR night IQ profile */
+#define IMAGE_ISP_MODE_AUTO     3u   /* IR board only: auto-switch by day/night source */
+#define IMAGE_ISP_MODE_DAY      IMAGE_ISP_MODE_OUTDOOR
 
 //device service configuration structure
 typedef struct {
@@ -444,15 +489,20 @@ typedef struct {
     uint32_t contrast;                       // image contrast (0-100)
     aicam_bool_t horizontal_flip;            // image horizontal flip
     aicam_bool_t vertical_flip;              // image vertical flip
-    uint32_t isp_mode;                       // IMAGE_ISP_MODE_OUTDOOR(0) / INDOOR(1) / CUSTOM
-    aicam_bool_t grayscale;                  // AICAM_TRUE: ISP grayscale overlay (PIPE1 RGB565)
+    uint32_t isp_mode;                       // standard: OUTDOOR(0)/INDOOR(1)/CUSTOM(255); IR: DAY OUTDOOR(0)/DAY INDOOR(1)/NIGHT(2)/AUTO(3)
     uint32_t aec;                            // image auto exposure control (0=manual, 1=auto)
     uint32_t startup_skip_frames;            // frames to skip on camera startup for stabilization (1-300)
     uint32_t fast_capture_skip_frames;       // frames to skip for fast capture (number of skipped frames for snapshot capture)
     uint32_t fast_capture_resolution;       // 0: 1280x720, 1: 1920x1080, 2: 2688x1520
     uint32_t fast_capture_jpeg_quality;     // fast capture JPEG encoding quality (0-100)
+    uint32_t runtime_capture_skip_frames;  // frames to drop before a runtime capture (0-30)
+    uint32_t runtime_capture_jpeg_quality; // runtime capture JPEG quality (1-100)
     aicam_bool_t capture_disable_comm;      // after capture: local storage only (no comm upload)
     aicam_bool_t capture_storage_ai;        // capture extra save draw AI result picture to storage switch
+    aicam_bool_t ai_capture_enable;         // AI master switch for captures: off = capture without
+                                             // AI inference (no annotated image, no result filter);
+                                             // also gates the sleep-wake quick-snapshot path
+    uint32_t exposure_cap_us;               // motion-blur suppression: AE exposure ceiling in us (0 = sensor default; 10000 = anti-blur). Applied at camera_init and on config PUT
 } image_config_t;
 
 /**
@@ -583,11 +633,108 @@ typedef struct {
                                              // captures no longer flash it; wakeup path unaffected
 } light_config_t;
 
+/**
+ * ISP-statistics auto source (lux/avgL/exposure/gain). Product UI now uses
+ * time + ambient light only; keep the code behind this switch so it can be
+ * revived without resurrecting deleted NVS keys / API shapes.
+ * 0 = compiled out of export/import, HTTP, NVS round-trip and runtime.
+ */
+#ifndef DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+#define DAY_NIGHT_ISP_STATS_SOURCE_ENABLE  0
+#endif
+
+/**
+ * @brief Day/Night auto-switch judgment source (IR board only)
+ */
+typedef enum {
+    DAY_NIGHT_SOURCE_TIME         = 0,  // custom time range
+    DAY_NIGHT_SOURCE_LIGHT_SENSOR = 1,  // ambient light sensor (ADC percent)
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+    DAY_NIGHT_SOURCE_ISP_STATS    = 2,  // ISP statistics (lux/avgL/exposure/gain)
+#endif
+} day_night_source_t;
+
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+#define DAY_NIGHT_SOURCE_MAX  DAY_NIGHT_SOURCE_ISP_STATS
+#else
+#define DAY_NIGHT_SOURCE_MAX  DAY_NIGHT_SOURCE_LIGHT_SENSOR
+/* Legacy NVS / export numeric value when ISP source was still shipped. */
+#define DAY_NIGHT_SOURCE_ISP_STATS_LEGACY  2u
+#endif
+
+/**
+ * @brief Day/Night configuration (IR board only)
+ * @note The active mode (day/night/auto) is stored in image_config_t.isp_mode
+ *       (IMAGE_ISP_MODE_DAY/NIGHT/AUTO). This struct holds the daytime IQ
+ *       scene, the auto-switch source selection, per-source
+ *       thresholds/schedule and IR light intensity. Dormant on standard
+ *       boards (no runtime effect).
+ */
+typedef struct {
+    day_night_source_t auto_source;          // judgment source when mode == AUTO
+
+    /* Daytime IQ scene: which IR day profile (outdoor / indoor) is used while
+       in DAY. IMAGE_ISP_MODE_OUTDOOR (0, default) or IMAGE_ISP_MODE_INDOOR (1).
+       In a manual day mode it follows isp_mode; in AUTO it selects the profile
+       used for the daytime. */
+    uint8_t  day_scene;
+
+    /* TIME source */
+    uint32_t time_start_hour;                 // night window start (hour 0-23)
+    uint32_t time_start_minute;               // night window start (minute 0-59)
+    uint32_t time_end_hour;                   // night window end (hour 0-23)
+    uint32_t time_end_minute;                 // night window end (minute 0-59)
+
+    /* LIGHT_SENSOR source (0-100; lower = darker) */
+    uint8_t  light_sensor_night_threshold;   // <= enter night
+    uint8_t  light_sensor_day_threshold;     // >= return to day (hysteresis)
+
+#if DAY_NIGHT_ISP_STATS_SOURCE_ENABLE
+    /* ISP_STATS source */
+    uint32_t isp_night_enter_lux;            // lux EMA <= -> night
+    uint32_t isp_day_enter_lux;              // lux EMA >= -> day
+    uint32_t isp_night_enter_exposure_us;    // us
+    uint32_t isp_night_enter_gain_mdb;       // milli-dB
+    uint8_t  isp_night_enter_avgl;           // average L (0-255)
+    uint32_t isp_day_enter_exposure_us;      // us
+    uint32_t isp_day_enter_gain_mdb;         // milli-dB
+    uint8_t  isp_day_enter_avgl;             // average L (0-255)
+    uint8_t  isp_ema_alpha_num;              // EMA smoothing numerator
+    uint8_t  isp_ema_alpha_den;              // EMA smoothing denominator
+#endif
+
+    /* IR light */
+    uint8_t  ir_brightness;                  // IR light intensity when night (0-100)
+} day_night_config_t;
+
 typedef struct {
     image_config_t image_config;
     light_config_t light_config;
     isp_config_t isp_config;
+    day_night_config_t day_night_config;
 } device_service_config_t;
+
+/* ==================== USB Configuration ==================== */
+
+#define USB_IP_STR_LEN 16    /* dotted quad + NUL */
+
+typedef struct {
+    aicam_bool_t device_enable;   /* Master switch for the USB device (CDC
+                                   * console + RNDIS NIC). OFF (default is
+                                   * ON): nothing on the USB device side is
+                                   * initialized at boot — no composite
+                                   * device, no DWC2 IRQ, saves power. The
+                                   * host sees no enumeration at all. */
+    /* RNDIS ("ud") netif addressing. follow_ap = TRUE (default): share the
+     * hotspot address (nm_wifi_ap_addr_plan — web-configurable, factory
+     * 192.168.10.10/24) — one web address for both links, the USB PC leases
+     * .251 (outside the AP DHCP pool). FALSE: use the static ip/netmask
+     * below; the USB PC then leases <ip host+1> with the device as
+     * router/DNS. */
+    aicam_bool_t follow_ap;
+    char ip[USB_IP_STR_LEN];        /* device IP, e.g. "192.168.20.1" */
+    char netmask[USB_IP_STR_LEN];   /* e.g. "255.255.255.0" */
+} usb_config_t;
 
 typedef struct {
     uint32_t session_timeout_ms;                       // Session timeout in milliseconds
@@ -677,6 +824,25 @@ typedef struct {
      * Values = communication_type_t (communication_service.h).
      * COMM_TYPE_NONE (0) = default (use system comm-pref logic, init all). */
     uint32_t          upload_comm_type;
+
+/* AI filter allowed-labels buffer: comma-separated class names, "" = all.
+ * Sized for a handful of typical COCO-length names. */
+#define CAPUP_AI_FILTER_LABELS_MAX  (256u)
+
+    /* AI inference filter: gate the whole capture (storage AND upload) on the
+     * model having a result. INDEPENDENT of ai_debug.confidence_threshold
+     * (that one filters detections inside post-processing; this one decides
+     * whether the capture is kept at all). */
+    aicam_bool_t      ai_filter_enable;        /* default FALSE */
+    uint8_t           ai_filter_threshold;     /* 1..100, default 50; capture is
+                                                  kept only when the best
+                                                  detection confidence*100 >=
+                                                  this value */
+    /* Allowed result labels, comma-separated class names ("person,car").
+     * Empty (default) = all labels pass. Only consulted while
+     * ai_filter_enable is set; matched case-sensitively against detection
+     * class_name strings (see system_service capture gate). */
+    char              ai_filter_labels[CAPUP_AI_FILTER_LABELS_MAX];
 } capture_upload_config_t;
 
 /* Upper bound of keep_sent_hours. A value >= this means "keep forever": no
@@ -696,6 +862,44 @@ typedef struct {
 #define CAPUP_FLASH_RECORDS_MAX     (256u)
 #define CAPUP_FLASH_RECORDS_DEFAULT (32u)
 
+/* AI inference filter threshold range/default (percent). */
+#define CAPUP_AI_FILTER_TH_MIN      (1u)
+#define CAPUP_AI_FILTER_TH_MAX      (100u)
+#define CAPUP_AI_FILTER_TH_DEFAULT  (50u)
+
+
+/* ==================== Video Stream Parameters ==================== */
+
+/** Live video stream (preview/RTSP/RTMP) resolution preset. */
+typedef enum {
+    STREAM_RES_PIPE2 = 0, /* Encode frames straight from the AI pipe (pipe2):
+                           * resolution follows the active model input; pipe1
+                           * stays free for still capture. */
+    STREAM_RES_720P  = 1, /* 1280x720 via pipe1 */
+    STREAM_RES_1080P = 2, /* 1920x1080 via pipe1 */
+} stream_resolution_t;
+
+#define VSTREAM_CFG_VERSION        (1u)
+
+/* H.264 VBR target bitrate, kbps. 256k keeps PIPE2/low-res usable, 8192k is a
+ * conservative ceiling for 1080p so an I-frame can't chronically overflow the
+ * 292KB VENC output buffer (QP escape ladder is the backstop, not the plan). */
+#define VSTREAM_BITRATE_MIN_KBPS     (256u)
+#define VSTREAM_BITRATE_MAX_KBPS     (8192u)
+#define VSTREAM_BITRATE_DEFAULT_KBPS (2000u)
+
+/* Keyframe (IDR) interval in seconds; legal values 1/2/4. */
+#define VSTREAM_GOP_SEC_MIN          (1u)
+#define VSTREAM_GOP_SEC_MAX          (4u)
+#define VSTREAM_GOP_SEC_DEFAULT      (1u)
+
+typedef struct {
+    uint32_t version;         /* schema version */
+    uint8_t  resolution;      /* stream_resolution_t */
+    uint32_t bitrate_kbps;    /* H.264 VBR target bitrate */
+    uint8_t  gop_sec;         /* keyframe interval, seconds (1/2/4) */
+} video_stream_param_t;
+
 // RTMP config is now part of video_stream_mode_config_t
 // These macros are kept for compatibility
 #define RTMP_CONFIG_MAX_URL_LENGTH         256
@@ -714,11 +918,13 @@ typedef struct {
     power_mode_config_t power_mode_config; // Power mode configuration
     device_info_config_t device_info;
     device_service_config_t device_service;
+    usb_config_t usb_config;               // USB device configuration
     network_service_config_t network_service;
     mqtt_service_config_t mqtt_service;
     auth_mgr_config_t auth_mgr;
     webhook_config_t webhook_config;
     capture_upload_config_t capture_upload; /* Capture/upload mode, storage, retry, schedule */
+    video_stream_param_t video_stream;      /* Live stream resolution/bitrate/gop */
     // RTMP config is now in work_mode_config.video_stream_mode
  } aicam_global_config_t;
  
@@ -926,6 +1132,18 @@ aicam_result_t json_config_update_device_mac_address(const char *mac_address);
 aicam_result_t json_config_get_network_service_config(network_service_config_t *network_service_config);
 
 /**
+ * @brief Get the web-configurable hotspot address (wifi_ap_ip/netmask).
+ *        Focused read for callers that cannot afford a full
+ *        network_service_config_t copy (e.g. route-adjacent contexts);
+ *        returns raw stored strings — empty means the factory plan.
+ * @param ip Output buffer (WIFI_AP_IP_STR_LEN bytes)
+ * @param netmask Output buffer (WIFI_AP_IP_STR_LEN bytes)
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_get_wifi_ap_addr(char ip[WIFI_AP_IP_STR_LEN],
+                                            char netmask[WIFI_AP_IP_STR_LEN]);
+
+/**
  * @brief Set network service configuration
  * @param network_service_config Network service configuration structure pointer
  * @return aicam_result_t Operation result
@@ -1071,6 +1289,15 @@ aicam_result_t json_config_get_device_service_image_config(image_config_t *image
 aicam_result_t json_config_set_device_service_image_config(const image_config_t *image_config);
 
 /**
+ * @brief Whether an isp_mode value is legal on this board variant
+ * @param isp_mode Candidate image_config_t.isp_mode
+ * @return AICAM_TRUE when the mode belongs to the board's legal set
+ *         (standard: OUTDOOR/INDOOR/CUSTOM; IR: OUTDOOR (day outdoor) /
+ *         INDOOR (day indoor) / NIGHT / AUTO)
+ */
+aicam_bool_t json_config_isp_mode_legal(uint32_t isp_mode);
+
+/**
  * @brief Get device service light configuration
  * @param light_config Light configuration structure pointer
  * @return aicam_result_t Operation result
@@ -1083,6 +1310,33 @@ aicam_result_t json_config_get_device_service_light_config(light_config_t *light
  * @return aicam_result_t Operation result
  */
 aicam_result_t json_config_set_device_service_light_config(const light_config_t *light_config);
+
+/**
+ * @brief Get day/night configuration (IR board feature; dormant on standard)
+ * @param day_night_config Day/Night configuration structure pointer
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_get_day_night_config(day_night_config_t *day_night_config);
+
+/**
+ * @brief Set day/night configuration (IR board feature; dormant on standard)
+ * @param day_night_config Day/Night configuration structure pointer
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_set_day_night_config(const day_night_config_t *day_night_config);
+/**
+ * @brief Get USB device configuration
+ * @param usb_config USB configuration structure pointer
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_get_usb_config(usb_config_t *usb_config);
+
+/**
+ * @brief Set USB device configuration (persisted to NVS immediately)
+ * @param usb_config USB configuration structure pointer
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_set_usb_config(const usb_config_t *usb_config);
 
 /**
  * @brief Get ISP configuration
@@ -1135,6 +1389,23 @@ aicam_result_t json_config_set_poe_config(const poe_config_persist_t *poe_config
  * @return poe_ip_mode_t IP mode
  */
 poe_ip_mode_t json_config_get_poe_ip_mode(void);
+
+/* ==================== NTP Configuration API ==================== */
+
+/**
+ * @brief Get NTP time-sync configuration
+ * @param ntp_config NTP configuration structure pointer
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_get_ntp_config(ntp_config_persist_t *ntp_config);
+
+/**
+ * @brief Set NTP time-sync configuration (persists to NVS; the caller applies
+ *        it at runtime via nm_sntp_apply_config())
+ * @param ntp_config NTP configuration structure pointer
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t json_config_set_ntp_config(const ntp_config_persist_t *ntp_config);
 
 /**
  * @brief Set PoE IP mode
@@ -1204,6 +1475,28 @@ aicam_result_t json_config_set_capture_upload_config(const capture_upload_config
  * @brief Fill capture-upload struct with safe defaults
  */
 void json_config_capture_upload_defaults(capture_upload_config_t *config);
+
+/**
+ * @brief Get live video stream parameters (resolution/bitrate/gop)
+ */
+aicam_result_t json_config_get_video_stream_param(video_stream_param_t *config);
+
+/**
+ * @brief Set live video stream parameters (persisted to NVS)
+ */
+aicam_result_t json_config_set_video_stream_param(const video_stream_param_t *config);
+
+/**
+ * @brief Fill video stream parameter struct with safe defaults
+ */
+void json_config_video_stream_defaults(video_stream_param_t *config);
+
+/**
+ * @brief Get the persisted AI-pipe (pipe2) input size in pixels
+ * @param width Output width (defaults to 224 when never synced)
+ * @param height Output height
+ */
+void json_config_get_ai_pipe_size(uint32_t *width, uint32_t *height);
 
 /**
  * @brief Create the LittleFS certificate directory (/certs) if it is missing
