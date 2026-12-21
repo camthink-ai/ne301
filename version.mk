@@ -80,7 +80,7 @@ WEB_VERSION_OVERRIDE     := 1.5.1.0
 # Model OTA: $(STEDGEAI_BIT).$(MODEL_VERSION_OVERRIDE) — BIT auto in stedgeai.mk (2.2->2, 3.0->3, 4.0->4)
 # APP major is also set to STEDGEAI_BIT in stedgeai.mk (aligned with MODEL prefix)
 MODEL_VERSION_OVERRIDE   := 0.0.0
-WAKECORE_VERSION_OVERRIDE := 0.2.7.6
+WAKECORE_VERSION_OVERRIDE := 0.2.7.7
 
 # Set component-specific version suffixes
 # - Leave undefined (commented or not set) to inherit main suffix
