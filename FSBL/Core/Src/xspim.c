@@ -21,6 +21,7 @@
 #include "../Inc/xspim.h"
 #include "main.h"
 #include <stdio.h>
+#include <string.h>
 
 /* USER CODE BEGIN 0 */
 
@@ -1300,8 +1301,14 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
     uint32_t current_addr = WriteAddr;
     uint32_t bytes_left = Size;
     uint32_t chunk;
+    uint8_t page_buf[XSPI_PAGE_SIZE];
     XSPI_RegularCmdTypeDef sCommand = {0};
     XSPI_NOR_ChipType chip = xspi_nor_chip;
+
+    if (Size == 0U)
+        return 0;
+    if (pData == NULL)
+        return -1;
 
     while (bytes_left > 0)
     {
@@ -1309,6 +1316,26 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         chunk = XSPI_PAGE_SIZE - (current_addr % XSPI_PAGE_SIZE);
         if (chunk > bytes_left)
             chunk = bytes_left;
+
+        /* Octal DTR mode (especially MX66 MACRONIX 16-bit byte-pair DTR with
+         * DQS disabled on writes) requires 2-byte aligned address and even
+         * DataLength; an odd transfer leaves XSPI stuck in BUSY=1 until
+         * timeout. Pad leading/trailing odd edge with 0xFF (no-op on NOR). */
+        uint32_t pad_head = current_addr & 1U;
+        uint32_t pad_tail = (pad_head + chunk) & 1U;
+        uint32_t tx_addr  = current_addr - pad_head;
+        uint32_t tx_len   = pad_head + chunk + pad_tail;
+        const uint8_t *tx_ptr = pData;
+
+        if (pad_head != 0U || pad_tail != 0U)
+        {
+            if (pad_head != 0U)
+                page_buf[0] = 0xFFU;
+            memcpy(&page_buf[pad_head], pData, chunk);
+            if (pad_tail != 0U)
+                page_buf[pad_head + chunk] = 0xFFU;
+            tx_ptr = page_buf;
+        }
 
         // 1. Enable write
         XSPI_WriteEnable(&hxspi2);
@@ -1319,11 +1346,11 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         sCommand.AddressMode        = HAL_XSPI_ADDRESS_8_LINES;
         sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
         sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_ENABLE;
-        sCommand.Address            = current_addr;
+        sCommand.Address            = tx_addr;
         sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
         sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
         sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
-        sCommand.DataLength         = chunk;
+        sCommand.DataLength         = tx_len;
         sCommand.DummyCycles        = 0;
         sCommand.DQSMode            = HAL_XSPI_DQS_DISABLE;
 
@@ -1338,11 +1365,17 @@ int32_t XSPI_NOR_Write(const uint8_t *pData, uint32_t WriteAddr, uint32_t Size)
         }
 
         if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
             return -1;
+        }
 
         // 3. Send data
-        if (HAL_XSPI_Transmit(&hxspi2, (uint8_t *)pData, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        if (HAL_XSPI_Transmit(&hxspi2, (uint8_t *)tx_ptr, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
             return -2;
+        }
 
         // 4. Wait for write completion
         XSPI_AutoPollingMemReady(&hxspi2);
@@ -1360,16 +1393,19 @@ int32_t XSPI_NOR_Read(uint8_t *pData, uint32_t ReadAddr, uint32_t Size)
     XSPI_RegularCmdTypeDef sCommand = {0};
     XSPI_NOR_ChipType chip = xspi_nor_chip;
 
+    if (Size == 0U)
+        return 0;
+    if (pData == NULL)
+        return -1;
+
     sCommand.OperationType      = HAL_XSPI_OPTYPE_COMMON_CFG;
     sCommand.InstructionMode    = HAL_XSPI_INSTRUCTION_8_LINES;
     sCommand.AddressMode        = HAL_XSPI_ADDRESS_8_LINES;
     sCommand.AddressWidth       = HAL_XSPI_ADDRESS_32_BITS;
     sCommand.AddressDTRMode     = HAL_XSPI_ADDRESS_DTR_ENABLE;
-    sCommand.Address            = ReadAddr;
     sCommand.AlternateBytesMode = HAL_XSPI_ALT_BYTES_NONE;
     sCommand.DataDTRMode        = HAL_XSPI_DATA_DTR_ENABLE;
     sCommand.DataMode           = HAL_XSPI_DATA_8_LINES;
-    sCommand.DataLength         = Size;
     sCommand.DQSMode            = HAL_XSPI_DQS_ENABLE;
 
     if (chip == XSPI_NOR_CHIP_MX66) {
@@ -1384,11 +1420,61 @@ int32_t XSPI_NOR_Read(uint8_t *pData, uint32_t ReadAddr, uint32_t Size)
         sCommand.DummyCycles        = GD55_DUMMY_CLOCK_CYCLES_READ;
     }
 
-    if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        return -1;
+    /* Fast path: already 2-byte aligned address and even length */
+    if (((ReadAddr & 1U) == 0U) && ((Size & 1U) == 0U))
+    {
+        sCommand.Address    = ReadAddr;
+        sCommand.DataLength = Size;
 
-    if (HAL_XSPI_Receive(&hxspi2, pData, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
-        return -2;
+        if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -1;
+        }
+
+        if (HAL_XSPI_Receive(&hxspi2, pData, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -2;
+        }
+
+        return 0;
+    }
+
+    /* Odd address or odd length: transfer 2-byte aligned chunks in Octal DTR
+     * so MACRONIX DTR byte-pair sequencing never misaligns or stalls. */
+    uint8_t rx_buf[XSPI_PAGE_SIZE];
+    uint32_t cur_addr = ReadAddr;
+    uint32_t left     = Size;
+    uint8_t *dst      = pData;
+
+    while (left > 0U)
+    {
+        uint32_t head     = cur_addr & 1U;
+        uint32_t max_copy = (uint32_t)sizeof(rx_buf) - 2U;
+        uint32_t copy_len = (left < max_copy) ? left : max_copy;
+        uint32_t rx_len   = (head + copy_len + 1U) & ~1U;
+
+        sCommand.Address    = cur_addr - head;
+        sCommand.DataLength = rx_len;
+
+        if (HAL_XSPI_Command(&hxspi2, &sCommand, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -1;
+        }
+
+        if (HAL_XSPI_Receive(&hxspi2, rx_buf, HAL_XSPI_TIMEOUT_DEFAULT_VALUE) != HAL_OK)
+        {
+            (void)HAL_XSPI_Abort(&hxspi2);
+            return -2;
+        }
+
+        memcpy(dst, &rx_buf[head], copy_len);
+        cur_addr += copy_len;
+        dst      += copy_len;
+        left     -= copy_len;
+    }
 
     return 0;
 }
