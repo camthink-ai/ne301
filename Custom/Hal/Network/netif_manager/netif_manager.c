@@ -1180,6 +1180,7 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
         switch (cmd) {
             case NETIF_CMD_INFO:
                 netif_info = (netif_info_t *)param;
+                LOCK_TCPIP_CORE();
                 lo_netif = netif_find(NETIF_NAME_LOCAL"0");
                 if (netif_info != NULL && lo_netif != NULL) {
                     netif_info = (netif_info_t *)param;
@@ -1201,6 +1202,7 @@ int netif_manager_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
                     memcpy(netif_info->gw, &lo_netif->gw.addr, sizeof(netif_info->gw));
                     ret = 0;
                 }
+                UNLOCK_TCPIP_CORE();
                 break;
             case NETIF_CMD_STATE:
                 *(netif_state_t *)param = NETIF_STATE_UP;
@@ -1802,11 +1804,18 @@ int nm_ctrl_netif_deinit(const char *if_name)
 /// @return Default network interface name
 const char *nm_get_default_netif_name(void)
 {
+    char name_copy[3] = {0, 0, 0};
+    LOCK_TCPIP_CORE();
     struct netif *netif = netif_get_default();
-    if (netif == NULL) return "NULL";
+    if (netif != NULL) {
+        name_copy[0] = netif->name[0];
+        name_copy[1] = netif->name[1];
+    }
+    UNLOCK_TCPIP_CORE();
+    if (name_copy[0] == 0) return "NULL";
     
     for (int i = 0; i < sizeof(if_name_type_list) / sizeof(if_name_type_t); i++) {
-        if (strncmp(netif->name, if_name_type_list[i].if_name, strlen(if_name_type_list[i].if_name)) == 0) {
+        if (strncmp(name_copy, if_name_type_list[i].if_name, strlen(if_name_type_list[i].if_name)) == 0) {
             return if_name_type_list[i].if_name;
         }
     }
@@ -1871,8 +1880,10 @@ int nm_ctrl_get_dns_server(int idx, uint8_t *dns_server)
 	const ip_addr_t *dns_addr = NULL;
     if (idx >= DNS_MAX_SERVERS || dns_server == NULL) return AICAM_ERROR_INVALID_PARAM;
 
+    LOCK_TCPIP_CORE();
     dns_addr = dns_getserver(idx);
     memcpy(dns_server, &(dns_addr->addr), 4);
+    UNLOCK_TCPIP_CORE();
     return AICAM_OK;
 }
 

@@ -655,18 +655,21 @@ int usbd_rndis_eth_tx(struct pbuf *p)
 
     /* Payload room only (leave 1 byte so MPS-aligned ZLP pad fits). Do not
      * cap to sizeof(whole buffer) — that still lets the copy walk past the
-     * end when tot_len is near the limit and a header is prepended. */
+     * end when tot_len is near the limit and a header is prepended.
+     * IMPORTANT: Never mutate p->tot_len — p may be a live lwIP TCP unacked
+     * segment pbuf referenced via pbuf_ref() and concurrently read by
+     * tcpip_thread during ACK/retransmit handling. */
+    uint32_t tx_len = 0;
     {
         uint32_t max_payload = sizeof(g_rndis_tx_buffer) - sizeof(rndis_data_packet_t) - 1u;
-        uint32_t remain;
+        uint32_t remain = p->tot_len;
         uint32_t copied = 0;
 
-        if (p->tot_len > max_payload) {
-            p->tot_len = max_payload;
+        if (remain > max_payload) {
+            remain = max_payload;
         }
 
         buffer = (uint8_t *)(g_rndis_tx_buffer + sizeof(rndis_data_packet_t));
-        remain = p->tot_len;
         for (q = p; q != NULL && remain > 0; q = q->next) {
             uint32_t n = q->len;
             if (n > remain) {
@@ -677,18 +680,18 @@ int usbd_rndis_eth_tx(struct pbuf *p)
             remain -= n;
             copied += n;
         }
-        p->tot_len = copied;
+        tx_len = copied;
     }
 
     hdr = (rndis_data_packet_t *)g_rndis_tx_buffer;
 
     memset(hdr, 0, sizeof(rndis_data_packet_t));
     hdr->MessageType = REMOTE_NDIS_PACKET_MSG;
-    hdr->MessageLength = sizeof(rndis_data_packet_t) + p->tot_len;
+    hdr->MessageLength = sizeof(rndis_data_packet_t) + tx_len;
     hdr->DataOffset = sizeof(rndis_data_packet_t) - sizeof(rndis_generic_msg_t);
-    hdr->DataLength = p->tot_len;
+    hdr->DataLength = tx_len;
 
-    return usbd_rndis_start_write(g_rndis_tx_buffer, sizeof(rndis_data_packet_t) + p->tot_len);
+    return usbd_rndis_start_write(g_rndis_tx_buffer, sizeof(rndis_data_packet_t) + tx_len);
 }
 #endif
 struct usbd_interface *usbd_rndis_init_intf(struct usbd_interface *intf,

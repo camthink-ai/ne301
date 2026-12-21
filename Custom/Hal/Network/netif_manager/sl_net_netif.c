@@ -3,6 +3,7 @@
 #include "lwip/etharp.h"
 #include "lwip/dhcp.h"
 #include "lwip/netifapi.h"
+#include "lwip/tcpip.h"
 #include "lwip/ethip6.h"
 #include "lwip/ip6_addr.h"
 #include "lwip/apps/mdns.h"
@@ -1141,9 +1142,11 @@ static int sl_net_set_client_link_up(sl_net_wifi_client_profile_t *profile)
 #endif /* LWIP_IPV6 */
     } else if (SL_IP_MANAGEMENT_DHCP == profile->ip.mode) {
 #if LWIP_IPV4 && LWIP_DHCP
+        LOCK_TCPIP_CORE();
         ip_addr_set_zero_ip4(&(client_netif.ip_addr));
         ip_addr_set_zero_ip4(&(client_netif.netmask));
         ip_addr_set_zero_ip4(&(client_netif.gw));
+        UNLOCK_TCPIP_CORE();
 
         osEventFlagsClear(sl_net_events, SL_NET_EVENT_FIRMWARE_ERROR);
         err = netifapi_dhcp_start(&client_netif);

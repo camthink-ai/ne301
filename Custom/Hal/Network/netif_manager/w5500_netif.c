@@ -4,6 +4,7 @@
 #include "lwip/etharp.h"
 #include "lwip/dhcp.h"
 #include "lwip/netifapi.h"
+#include "lwip/tcpip.h"
 #include "Log/debug.h"
 #include "dhcpserver.h"
 #include "mem.h"
@@ -459,9 +460,11 @@ int w5500_netif_up(void)
     }
 
     if (eth_config.ip_mode == NETIF_IP_MODE_DHCP) {    // DHCP client Mode
+        LOCK_TCPIP_CORE();
         ip_addr_set_zero_ip4(&(eth_netif.ip_addr));
         ip_addr_set_zero_ip4(&(eth_netif.netmask));
         ip_addr_set_zero_ip4(&(eth_netif.gw));
+        UNLOCK_TCPIP_CORE();
 
         ret = netifapi_dhcp_start(&eth_netif);
         if (ret == ERR_OK) {

@@ -294,7 +294,7 @@ static void usb_rndis_tcpip_link_up_fn(void *ctx)
 static void usb_rndis_tcpip_link_down_fn(void *ctx)
 {
     (void)ctx;
-    (void)netifapi_dhcp_stop(&rndis_netif);
+    dhcp_stop(&rndis_netif);
     netif_set_down(&rndis_netif);
     netif_set_link_down(&rndis_netif);
     usb_rndis_netif_link_flags &= ~USB_RNDIS_EVENT_UP;
@@ -577,9 +577,11 @@ int usb_rndis_netif_up(void)
     if (ret != ERR_OK) return AICAM_ERROR;
 
     if (usb_rndis_netif_cfg.ip_mode == NETIF_IP_MODE_DHCP) {
+        LOCK_TCPIP_CORE();
         ip_addr_set_zero_ip4(&(rndis_netif.ip_addr));
         ip_addr_set_zero_ip4(&(rndis_netif.netmask));
         ip_addr_set_zero_ip4(&(rndis_netif.gw));
+        UNLOCK_TCPIP_CORE();
         ret = netifapi_dhcp_start(&rndis_netif);
         if (ret != ERR_OK){
             netifapi_netif_set_down(&rndis_netif);

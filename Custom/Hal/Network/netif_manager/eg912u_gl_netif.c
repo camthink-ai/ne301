@@ -2,6 +2,7 @@
 #include <string.h>
 #include "common_utils.h"
 #include "lwip/etharp.h"
+#include "lwip/tcpip.h"
 #include "netif/ppp/pppos.h"
 #include "netif/ppp/pppapi.h"
 #include "Log/debug.h"
@@ -387,8 +388,10 @@ int eg912u_netif_up(void)
 #endif
 
     osMutexAcquire(eg912u_ppp_mutex, osWaitForever);
+    LOCK_TCPIP_CORE();
     eg912u_ppp_pcb = pppos_create(&eg912u_netif, eg912u_ppp_output_cb, eg912u_ppp_status_cb, NULL);
     if (eg912u_ppp_pcb == NULL) {
+        UNLOCK_TCPIP_CORE();
         LOG_DRV_ERROR("create pppos failed!");
 #if USE_OLD_CAT1
         device_ioctl(cat1_dev, CAT1_CMD_EXIT_PPP, NULL, 0);
@@ -401,9 +404,12 @@ int eg912u_netif_up(void)
         eg912u_netif.name[1] = NETIF_NAME_4G_CAT1[1];
         osEventFlagsClear(eg912u_events, EG912U_EVENT_PPP_CNT | EG912U_EVENT_PPP_EXIT);
         ret = ppp_connect(eg912u_ppp_pcb, 0);
+        UNLOCK_TCPIP_CORE();
         if (ret != ERR_OK) {
             LOG_DRV_ERROR("ppp_connect failed(ret = %d)!", ret);
+            osMutexRelease(eg912u_ppp_mutex);
             eg912u_netif_down();
+            return ret;
         }
     }
     osMutexRelease(eg912u_ppp_mutex);
@@ -448,7 +454,9 @@ int eg912u_netif_down(void)
         modem_device_exit_ppp((event & osFlagsError) ? 1 : 0);
 #endif
         osMutexAcquire(eg912u_ppp_mutex, osWaitForever);
+        LOCK_TCPIP_CORE();
         if (eg912u_ppp_pcb->phase != PPP_PHASE_DEAD) eg912u_ppp_pcb->phase = PPP_PHASE_DEAD;
+        UNLOCK_TCPIP_CORE();
         pppapi_free(eg912u_ppp_pcb);
         eg912u_ppp_pcb = NULL;
     }
